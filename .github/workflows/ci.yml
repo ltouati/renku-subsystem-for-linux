@@ -151,7 +151,7 @@ jobs:
           #define S(fn) int fn(void) { return 0; }
           S(nvmm_init) S(nvmm_machine_create) S(nvmm_machine_destroy)
           S(nvmm_vcpu_create) S(nvmm_vcpu_destroy) S(nvmm_vcpu_configure)
-          S(nvmm_vcpu_run) S(nvmm_hva_map) S(nvmm_gpa_map)
+          S(nvmm_vcpu_run) S(nvmm_hva_map) S(nvmm_hva_unmap) S(nvmm_gpa_map) S(nvmm_gpa_unmap)
           S(nvmm_vcpu_getstate) S(nvmm_vcpu_setstate) S(nvmm_vcpu_inject)
           S(nvmm_vcpu_intwin) S(nvmm_vcpu_dump)
           S(nvmm_vlapic_read) S(nvmm_vlapic_write) S(nvmm_vlapic_msi)
