@@ -244,6 +244,13 @@ pub mod renku {
         ) -> usize;
         fn be_video_in_stop(video_in: *mut BeVideoInHandle);
         fn be_video_in_destroy(video_in: *mut BeVideoInHandle);
+        fn be_screen_capture_bgra(
+            out: *mut u8,
+            max_len: usize,
+            out_width: *mut u32,
+            out_height: *mut u32,
+            out_stride: *mut u32,
+        ) -> usize;
         fn be_app_create(cb: BeCallbacks) -> *mut BeAppHandle;
         fn be_app_run(app: *mut BeAppHandle);
         fn be_app_quit(app: *mut BeAppHandle);
@@ -894,6 +901,32 @@ pub mod renku {
             Arc::new(Self {
                 handle: unsafe { be_video_in_create() },
             })
+        }
+    }
+
+    /// Capture the main RenkuOS screen as BGRA32 into `buf` (delegating to `VenusHWInterface`
+    /// Mode-B KMS capture on RenkuOS Venus displays). Caps scratch buffer at 32 MiB (e.g. 4K).
+    pub fn capture_screen_bgra(buf: &mut Vec<u8>) -> Option<(u32, u32, usize)> {
+        const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+        if buf.len() < MAX_CAPTURE_BYTES {
+            buf.resize(MAX_CAPTURE_BYTES, 0);
+        }
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut stride = 0u32;
+        let n = unsafe {
+            be_screen_capture_bgra(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut w,
+                &mut h,
+                &mut stride,
+            )
+        };
+        if n == 0 || w == 0 || h == 0 || stride == 0 {
+            None
+        } else {
+            Some((w, h, stride as usize))
         }
     }
 

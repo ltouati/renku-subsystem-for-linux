@@ -221,8 +221,8 @@ pub fn scale_yuyv(
 
 /// Probe the host webcam once to discover its native resolution so `/dev/video0` can advertise
 /// the hardware's exact dimensions before Chrome opens it.
-fn probe_host_webcam_resolution() -> Option<(u32, u32)> {
-    let mut stream = connect_host_vsock(DEFAULT_VIDEO_PORT).ok()?;
+fn probe_host_video_resolution(vsock_port: u32) -> Option<(u32, u32)> {
+    let mut stream = connect_host_vsock(vsock_port).ok()?;
     let tv = libc::timeval {
         tv_sec: 2,
         tv_usec: 0,
@@ -248,6 +248,10 @@ pub struct VideoBridge {
 
 impl VideoBridge {
     pub fn start(dev_path: PathBuf) -> io::Result<Self> {
+        Self::start_on_port(dev_path, DEFAULT_VIDEO_PORT)
+    }
+
+    pub fn start_on_port(dev_path: PathBuf, vsock_port: u32) -> io::Result<Self> {
         if !Path::new(&dev_path).exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -255,7 +259,7 @@ impl VideoBridge {
             ));
         }
 
-        // Allow unprivileged guest users (and Chrome's sandboxed capture process) to open /dev/video0.
+        // Allow unprivileged guest users (and Chrome's sandboxed capture process) to open /dev/videoN.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -265,8 +269,8 @@ impl VideoBridge {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
         let handle = thread::Builder::new()
-            .name("rsl-video-bridge".into())
-            .spawn(move || Self::worker_loop(dev_path, stop_c))?;
+            .name(format!("rsl-video-{vsock_port}"))
+            .spawn(move || Self::worker_loop(dev_path, vsock_port, stop_c))?;
 
         Ok(Self {
             stop,
@@ -274,7 +278,7 @@ impl VideoBridge {
         })
     }
 
-    fn worker_loop(dev_path: PathBuf, stop: Arc<AtomicBool>) {
+    fn worker_loop(dev_path: PathBuf, vsock_port: u32, stop: Arc<AtomicBool>) {
         let mut dev = match OpenOptions::new().read(true).write(true).open(&dev_path) {
             Ok(f) => f,
             Err(e) => {
@@ -284,9 +288,9 @@ impl VideoBridge {
         };
         let fd = dev.as_raw_fd();
 
-        // Discover native camera resolution once (falls back to 640x480 if host camera isn't ready).
-        let (mut cur_w, mut cur_h) =
-            probe_host_webcam_resolution().unwrap_or((VIDEO_DEFAULT_WIDTH, VIDEO_DEFAULT_HEIGHT));
+        // Discover native source resolution once (falls back to 640x480 if host isn't ready).
+        let (mut cur_w, mut cur_h) = probe_host_video_resolution(vsock_port)
+            .unwrap_or((VIDEO_DEFAULT_WIDTH, VIDEO_DEFAULT_HEIGHT));
 
         if let Err(e) = v4l2_set_yuyv_format(fd, cur_w, cur_h) {
             eprintln!("rsl-agent: VIDIOC_S_FMT({cur_w}x{cur_h}) failed: {e}");
@@ -321,7 +325,7 @@ impl VideoBridge {
             }
 
             // At least one Linux client is capturing from /dev/video0: connect to host camera.
-            let mut stream = match connect_host_vsock(DEFAULT_VIDEO_PORT) {
+            let mut stream = match connect_host_vsock(vsock_port) {
                 Ok(s) => s,
                 Err(_) => {
                     if let Some(count) = v4l2_poll_client_usage(fd, 250) {

@@ -19,6 +19,7 @@ pub struct GuestFeatures {
     pub webcam: bool,
     pub gpu_3d: bool,
     pub docker: bool,
+    pub screen: bool,
 }
 
 impl Default for GuestFeatures {
@@ -29,6 +30,7 @@ impl Default for GuestFeatures {
             webcam: true,
             gpu_3d: true,
             docker: true,
+            screen: false,
         }
     }
 }
@@ -50,6 +52,7 @@ impl GuestFeatures {
             webcam: false,
             gpu_3d: false,
             docker: false,
+            screen: false,
         };
         if token == "none" || token.is_empty() {
             return f;
@@ -61,6 +64,7 @@ impl GuestFeatures {
                 "webcam" => f.webcam = true,
                 "gpu3d" | "3d" | "gpu" => f.gpu_3d = true,
                 "docker" => f.docker = true,
+                "screen" => f.screen = true,
                 _ => {}
             }
         }
@@ -315,6 +319,7 @@ mod tests {
                 webcam: false,
                 gpu_3d: false,
                 docker: false,
+                screen: false,
             }
         );
         assert_eq!(
@@ -325,16 +330,18 @@ mod tests {
                 webcam: false,
                 gpu_3d: false,
                 docker: true,
+                screen: false,
             }
         );
         assert_eq!(
-            GuestFeatures::from_cmdline("rsl.features=gui,audio,webcam,gpu3d,docker"),
+            GuestFeatures::from_cmdline("rsl.features=gui,audio,webcam,gpu3d,docker,screen"),
             GuestFeatures {
                 gui: true,
                 audio: true,
                 webcam: true,
                 gpu_3d: true,
                 docker: true,
+                screen: true,
             }
         );
     }

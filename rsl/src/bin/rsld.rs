@@ -230,6 +230,10 @@ struct Args {
     #[arg(long)]
     allow_ssh_agent: bool,
 
+    /// Allow guest read-only access to host screen capture via /dev/video1 (opt-in; disabled by default)
+    #[arg(long)]
+    allow_screen_capture: bool,
+
     /// Enable host audio & microphone passthrough
     #[arg(long)]
     audio: bool,
@@ -556,6 +560,9 @@ fn main() -> anyhow::Result<()> {
         if args.allow_ssh_agent {
             saved_args.push("--allow-ssh-agent".into());
         }
+        if args.allow_screen_capture {
+            saved_args.push("--allow-screen-capture".into());
+        }
         if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
             let _ = write_daemon_autostart_script(
                 Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
@@ -775,6 +782,7 @@ fn main() -> anyhow::Result<()> {
         config_dir: use_registry.then_some(config_dir),
         allow_host_exec: args.allow_host_exec && !args.no_host_exec,
         allow_ssh_agent: args.allow_ssh_agent,
+        allow_screen_capture: args.allow_screen_capture,
     }));
 
     let idle_timeout = if resolved_idle == 0 {

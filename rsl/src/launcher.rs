@@ -142,6 +142,8 @@ pub struct VmmCliConfig {
     pub allow_host_exec: bool,
     /// Allow guest access to the host SSH agent via vsock bridge (default `false`, opt-in).
     pub allow_ssh_agent: bool,
+    /// Allow guest read-only access to host screen capture via `/dev/video1` (default `false`, opt-in).
+    pub allow_screen_capture: bool,
 }
 
 struct PersistentGui {
@@ -151,11 +153,13 @@ struct PersistentGui {
     audio_socket: PathBuf,
     video_socket: PathBuf,
     video_codec_socket: PathBuf,
+    screen_capture_socket: PathBuf,
     shm_info: PathBuf,
     gui_enabled: bool,
     audio_enabled: bool,
     webcam_enabled: bool,
     gpu_3d_enabled: bool,
+    screen_capture_enabled: bool,
 }
 
 impl PersistentGui {
@@ -201,6 +205,7 @@ impl PersistentGui {
         let _ = std::fs::remove_file(PathBuf::from(audio_in));
         let _ = std::fs::remove_file(&self.video_socket);
         let _ = std::fs::remove_file(&self.video_codec_socket);
+        let _ = std::fs::remove_file(&self.screen_capture_socket);
         let _ = std::fs::remove_file(&self.shm_info);
     }
 }
@@ -283,7 +288,7 @@ impl VmmCliLauncher {
         } else {
             return Ok(None);
         };
-        let (gui_sock, shm_info, audio_sock, video_sock, video_codec_sock) =
+        let (gui_sock, shm_info, audio_sock, video_sock, video_codec_sock, screen_cap_sock) =
             if let Some(vsock_path) = cfg.vsock_socket.as_ref() {
                 (
                     gui_vsock_socket_path(vsock_path, cfg.gui_port),
@@ -294,9 +299,14 @@ impl VmmCliLauncher {
                         vsock_path,
                         rsl_proto::video_codec::DEFAULT_VIDEO_CODEC_VSOCK_PORT,
                     ),
+                    interop_vsock_socket_path(
+                        vsock_path,
+                        rsl_proto::interop::DEFAULT_SCREEN_CAPTURE_VSOCK_PORT,
+                    ),
                 )
             } else {
                 (
+                    PathBuf::new(),
                     PathBuf::new(),
                     PathBuf::new(),
                     PathBuf::new(),
@@ -314,6 +324,7 @@ impl VmmCliLauncher {
                 && pg.audio_enabled == cfg.enable_audio
                 && pg.webcam_enabled == cfg.enable_webcam
                 && pg.gpu_3d_enabled == cfg.enable_gpu_3d
+                && pg.screen_capture_enabled == cfg.allow_screen_capture
             {
                 return Ok((gui_enabled && !shm_info.as_os_str().is_empty()).then_some(shm_info));
             }
@@ -353,6 +364,11 @@ impl VmmCliLauncher {
         } else if !video_codec_sock.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&video_codec_sock);
         }
+        if cfg.allow_screen_capture && !screen_cap_sock.as_os_str().is_empty() {
+            gcmd.arg("--screen-capture-unix").arg(&screen_cap_sock);
+        } else if !screen_cap_sock.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&screen_cap_sock);
+        }
         if let Some(ds) = daemon_sock.as_ref() {
             gcmd.arg("--daemon-sock").arg(ds).arg("--deskbar");
         }
@@ -366,14 +382,16 @@ impl VmmCliLauncher {
         let wait_audio = cfg.enable_audio && !audio_sock.as_os_str().is_empty();
         let wait_video = cfg.enable_webcam && !video_sock.as_os_str().is_empty();
         let wait_vcodec = cfg.enable_gpu_3d && !video_codec_sock.as_os_str().is_empty();
-        if wait_gui || wait_audio || wait_video || wait_vcodec {
+        let wait_screen = cfg.allow_screen_capture && !screen_cap_sock.as_os_str().is_empty();
+        if wait_gui || wait_audio || wait_video || wait_vcodec || wait_screen {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(1) {
                 let gui_ready = !wait_gui || gui_sock.exists();
                 let audio_ready = !wait_audio || audio_sock.exists();
                 let video_ready = !wait_video || video_sock.exists();
                 let vcodec_ready = !wait_vcodec || video_codec_sock.exists();
-                if gui_ready && audio_ready && video_ready && vcodec_ready {
+                let screen_ready = !wait_screen || screen_cap_sock.exists();
+                if gui_ready && audio_ready && video_ready && vcodec_ready && screen_ready {
                     break;
                 }
                 if let Ok(Some(status)) = gchild.try_wait() {
@@ -392,11 +410,13 @@ impl VmmCliLauncher {
             audio_socket: audio_sock,
             video_socket: video_sock,
             video_codec_socket: video_codec_sock,
+            screen_capture_socket: screen_cap_sock,
             shm_info: shm_info.clone(),
             gui_enabled,
             audio_enabled: cfg.enable_audio,
             webcam_enabled: cfg.enable_webcam,
             gpu_3d_enabled: cfg.enable_gpu_3d,
+            screen_capture_enabled: cfg.allow_screen_capture,
         });
         Ok((gui_enabled && !shm_info.as_os_str().is_empty()).then_some(shm_info))
     }
@@ -753,10 +773,23 @@ impl VmLauncher for VmmCliLauncher {
         }
         if cfg.enable_webcam {
             feats.push("webcam");
+        }
+        if cfg.allow_screen_capture {
+            feats.push("screen");
+        }
+        if cfg.enable_webcam && cfg.allow_screen_capture {
+            cmdline.push_str(
+                " v4l2loopback.devices=2 v4l2loopback.video_nr=0,1 v4l2loopback.exclusive_caps=1,1",
+            );
+        } else if cfg.enable_webcam {
             // Required for Chrome / WebRTC (Google Meet) to enumerate /dev/video0:
             // without exclusive_caps=1, v4l2loopback advertises V4L2_CAP_VIDEO_OUTPUT
             // alongside CAPTURE and Chromium's V4L2 factory filters the device out.
             cmdline.push_str(" v4l2loopback.exclusive_caps=1");
+        } else if cfg.allow_screen_capture {
+            cmdline.push_str(
+                " v4l2loopback.devices=1 v4l2loopback.video_nr=1 v4l2loopback.exclusive_caps=1",
+            );
         }
         if cfg.enable_gpu_3d {
             feats.push("gpu3d");
@@ -957,11 +990,13 @@ mod tests {
             audio_socket: PathBuf::new(),
             video_socket: PathBuf::new(),
             video_codec_socket: PathBuf::new(),
+            screen_capture_socket: PathBuf::new(),
             shm_info: PathBuf::new(),
             gui_enabled: false,
             audio_enabled: false,
             webcam_enabled: false,
             gpu_3d_enabled: false,
+            screen_capture_enabled: false,
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         while pg.is_alive() && Instant::now() < deadline {
@@ -1034,6 +1069,7 @@ mod tests {
             config_dir: None,
             allow_host_exec: false,
             allow_ssh_agent: false,
+            allow_screen_capture: false,
         });
 
         launcher.ensure_interop_server();

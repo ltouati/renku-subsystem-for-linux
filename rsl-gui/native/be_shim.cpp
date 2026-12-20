@@ -3443,4 +3443,49 @@ void be_video_in_destroy(BeVideoInHandle* video_in) {
     delete reinterpret_cast<RslVideoRecorder*>(video_in);
 }
 
+// Opt-in host screen capture via BScreen::GetBitmap() (delegates to VenusHWInterface
+// Mode-B KMS capture transparently on RenkuOS Venus displays). Returns bytes written,
+// or 0 on error / unsupported format / insufficient buffer.
+size_t be_screen_capture_bgra(uint8_t* out, size_t max_len, uint32_t* out_width,
+                              uint32_t* out_height, uint32_t* out_stride) {
+    if (out == nullptr || out_width == nullptr || out_height == nullptr || out_stride == nullptr) {
+        return 0;
+    }
+    *out_width = 0;
+    *out_height = 0;
+    *out_stride = 0;
+
+    BScreen screen(B_MAIN_SCREEN_ID);
+    if (!screen.IsValid()) {
+        return 0;
+    }
+    BBitmap* bmp = nullptr;
+    if (screen.GetBitmap(&bmp, false) != B_OK || bmp == nullptr) {
+        delete bmp;
+        return 0;
+    }
+
+    size_t copied = 0;
+    color_space cs = bmp->ColorSpace();
+    if (cs == B_RGB32 || cs == B_RGBA32) {
+        BRect bounds = bmp->Bounds();
+        int32 w = bounds.IntegerWidth() + 1;
+        int32 h = bounds.IntegerHeight() + 1;
+        int32 bpr = bmp->BytesPerRow();
+        const uint8_t* bits = reinterpret_cast<const uint8_t*>(bmp->Bits());
+        if (bits != nullptr && w > 0 && h > 0 && bpr >= w * 4 && w <= 8192 && h <= 8192) {
+            size_t total = static_cast<size_t>(bpr) * static_cast<size_t>(h);
+            if (total <= max_len && total <= static_cast<size_t>(bmp->BitsLength())) {
+                memcpy(out, bits, total);
+                *out_width = static_cast<uint32_t>(w);
+                *out_height = static_cast<uint32_t>(h);
+                *out_stride = static_cast<uint32_t>(bpr);
+                copied = total;
+            }
+        }
+    }
+    delete bmp;
+    return copied;
+}
+
 }  // extern "C"

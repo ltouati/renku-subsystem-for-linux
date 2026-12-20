@@ -5,6 +5,7 @@ pub mod audio;
 pub mod backend;
 pub mod control;
 pub mod keymap;
+pub mod screen_capture;
 pub mod session;
 pub mod shm;
 pub mod video;

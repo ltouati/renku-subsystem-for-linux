@@ -652,6 +652,23 @@ fn main() -> std::io::Result<()> {
         };
 
     #[cfg(target_os = "linux")]
+    let mut _screen_bridge: Option<rsl_agent::video::VideoBridge> =
+        if guest_features.screen && (init_mode || enable_gui) && Path::new("/dev/video1").exists() {
+            match rsl_agent::video::VideoBridge::start_on_port(
+                PathBuf::from("/dev/video1"),
+                rsl_proto::interop::DEFAULT_SCREEN_CAPTURE_VSOCK_PORT,
+            ) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("rsl-agent screen capture bridge disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+    #[cfg(target_os = "linux")]
     let mut xwayland_child: Option<Child> =
         if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
             use std::os::unix::process::CommandExt;
