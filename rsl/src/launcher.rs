@@ -735,6 +735,10 @@ impl VmLauncher for VmmCliLauncher {
         }
         if cfg.enable_webcam {
             feats.push("webcam");
+            // Required for Chrome / WebRTC (Google Meet) to enumerate /dev/video0:
+            // without exclusive_caps=1, v4l2loopback advertises V4L2_CAP_VIDEO_OUTPUT
+            // alongside CAPTURE and Chromium's V4L2 factory filters the device out.
+            cmdline.push_str(" v4l2loopback.exclusive_caps=1");
         }
         if cfg.enable_gpu_3d {
             feats.push("gpu3d");
