@@ -3,9 +3,9 @@
 //! ("Present now" -> "Entire Screen") on Wayland, fed on-demand from RenkuOS `rsl-gui`
 //! over `AF_VSOCK` port `20006`.
 
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -43,6 +43,9 @@ Gst.init(None)
 VMADDR_CID_HOST = 2
 VSOCK_SCREEN_PORT = 20006
 MAX_FRAME_LEN = 16 * 1024 * 1024
+MAX_SESSIONS = 16
+MAX_TOKEN_LEN = 64
+PW_DUMP_BIN = "/usr/bin/pw-dump"
 
 PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
 PORTAL_OBJ_PATH = "/org/freedesktop/portal/desktop"
@@ -65,7 +68,7 @@ def find_pipewire_node_id(node_name, timeout=3.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            out = subprocess.check_output(["pw-dump"], stderr=subprocess.DEVNULL, timeout=1.0)
+            out = subprocess.check_output([PW_DUMP_BIN], stderr=subprocess.DEVNULL, timeout=1.0)
             objs = json.loads(out.decode("utf-8", "replace"))
             for obj in objs:
                 if obj.get("type") != "PipeWire:Interface:Node":
@@ -77,6 +80,11 @@ def find_pipewire_node_id(node_name, timeout=3.0):
             pass
         time.sleep(0.1)
     return 0
+
+
+def sanitize_dbus_token(raw, fallback):
+    cleaned = "".join(c if (c.isalnum() or c == "_") else "_" for c in str(raw))[:MAX_TOKEN_LEN]
+    return cleaned if cleaned else fallback
 
 
 class ScreenStreamProducer:
@@ -110,30 +118,33 @@ class ScreenStreamProducer:
         s.settimeout(2.0)
         self.sock = s
 
-        desc = (
-            f"appsrc name=src is-live=true format=time do-timestamp=true "
-            f"max-buffers=2 leaky-type=downstream "
-            f"caps=video/x-raw,format=YUY2,width={w},height={h},framerate={self.fps}/1 ! "
-            f"videoconvert ! video/x-raw,format=BGRx ! "
-            f"pipewiresink name=sink mode=provide client-name=rsl-screen"
-        )
-        self.pipeline = Gst.parse_launch(desc)
-        self.appsrc = self.pipeline.get_by_name("src")
-        sink = self.pipeline.get_by_name("sink")
-        st = Gst.Structure.new_empty("props")
-        st.set_value("media.class", "Video/Source")
-        st.set_value("node.name", self.node_name)
-        st.set_value("node.description", "RenkuOS Screen")
-        sink.set_property("stream-properties", st)
-        self.pipeline.set_state(Gst.State.PLAYING)
+        try:
+            desc = (
+                f"appsrc name=src is-live=true format=time do-timestamp=true "
+                f"max-buffers=2 leaky-type=downstream "
+                f"caps=video/x-raw,format=YUY2,width={w},height={h},framerate={self.fps}/1 ! "
+                f"videoconvert ! video/x-raw,format=BGRx ! "
+                f"pipewiresink name=sink mode=provide client-name=rsl-screen"
+            )
+            self.pipeline = Gst.parse_launch(desc)
+            self.appsrc = self.pipeline.get_by_name("src")
+            sink = self.pipeline.get_by_name("sink")
+            st = Gst.Structure.new_empty("props")
+            st.set_value("media.class", "Video/Source")
+            st.set_value("node.name", self.node_name)
+            st.set_value("node.description", "RenkuOS Screen")
+            sink.set_property("stream-properties", st)
+            self.pipeline.set_state(Gst.State.PLAYING)
 
-        self.thread = threading.Thread(target=self._pump_loop, daemon=True)
-        self.thread.start()
+            self.thread = threading.Thread(target=self._pump_loop, daemon=True)
+            self.thread.start()
 
-        self.node_id = find_pipewire_node_id(self.node_name, timeout=3.0)
-        if self.node_id == 0:
+            self.node_id = find_pipewire_node_id(self.node_name, timeout=3.0)
+            if self.node_id == 0:
+                raise RuntimeError("PipeWire node_id not found for rsl-screen")
+        except Exception:
             self.stop()
-            raise RuntimeError("PipeWire node_id not found for rsl-screen")
+            raise
         return self.node_id, self.width, self.height
 
     def _pump_loop(self):
@@ -163,18 +174,29 @@ class ScreenStreamProducer:
 
     def stop(self):
         self.stop_ev.set()
-        if self.sock is not None:
+        sock = self.sock
+        self.sock = None
+        if sock is not None:
             try:
-                self.sock.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-            self.sock = None
-        if self.pipeline is not None:
             try:
-                self.pipeline.set_state(Gst.State.NULL)
+                sock.close()
             except Exception:
                 pass
-            self.pipeline = None
+        thread = self.thread
+        self.thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        pipeline = self.pipeline
+        self.pipeline = None
+        self.appsrc = None
+        if pipeline is not None:
+            try:
+                pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
 
 
 class PortalRequest(dbus.service.Object):
@@ -250,11 +272,15 @@ class ScreenCastPortal(dbus.service.Object):
             for sess in stale:
                 sess.close_internal()
 
+    def close_all(self):
+        for sess in list(self.sessions.values()):
+            sess.close_internal()
+
     def _make_request_path(self, sender, options):
         self.counter += 1
-        token = str(options.get("handle_token", f"rsl_{self.counter}"))
-        token = "".join(c if (c.isalnum() or c == "_") else "_" for c in token)
-        clean_sender = sender.lstrip(":").replace(".", "_")
+        fallback = f"rsl_{self.counter}"
+        token = sanitize_dbus_token(options.get("handle_token", fallback), fallback)
+        clean_sender = sanitize_dbus_token((sender or "anon").lstrip(":").replace(".", "_"), "anon")
         return f"/org/freedesktop/portal/desktop/request/{clean_sender}/{token}"
 
     def _emit_response(self, req_obj, sender, code, results):
@@ -304,11 +330,16 @@ class ScreenCastPortal(dbus.service.Object):
     def CreateSession(self, options, sender=None):
         req_path = self._make_request_path(sender, options)
         req_obj = PortalRequest(self.bus, req_path)
+        if len(self.sessions) >= MAX_SESSIONS:
+            self._emit_response(req_obj, sender, 2, {})
+            return dbus.ObjectPath(req_path)
         self.counter += 1
-        stoken = str(options.get("session_handle_token", f"sess_{self.counter}"))
-        stoken = "".join(c if (c.isalnum() or c == "_") else "_" for c in stoken)
-        clean_sender = sender.lstrip(":").replace(".", "_")
+        fallback = f"sess_{self.counter}"
+        stoken = sanitize_dbus_token(options.get("session_handle_token", fallback), fallback)
+        clean_sender = sanitize_dbus_token((sender or "anon").lstrip(":").replace(".", "_"), "anon")
         sess_path = f"/org/freedesktop/portal/desktop/session/{clean_sender}/{stoken}"
+        if sess_path in self.sessions:
+            sess_path = f"{sess_path}_{self.counter}"
         sess = PortalSession(
             self.bus,
             sess_path,
@@ -391,11 +422,14 @@ def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
     _name = dbus.service.BusName(PORTAL_BUS_NAME, bus)
-    _portal = ScreenCastPortal(bus)
+    portal = ScreenCastPortal(bus)
     loop = GLib.MainLoop()
     signal.signal(signal.SIGTERM, lambda *_: loop.quit())
     signal.signal(signal.SIGINT, lambda *_: loop.quit())
-    loop.run()
+    try:
+        loop.run()
+    finally:
+        portal.close_all()
 
 
 if __name__ == "__main__":
@@ -413,36 +447,60 @@ pub struct ScreencastPortalService {
     pub dbus_addr: String,
 }
 
+fn spawn_user_daemon(
+    bin: &str,
+    args: &[&str],
+    runtime_dir: &Path,
+    dbus_addr: Option<&str>,
+    uid: u32,
+    gid: u32,
+) -> Option<Child> {
+    if !Path::new(bin).exists() {
+        return None;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(addr) = dbus_addr {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+    }
+    if uid != 0 {
+        cmd.uid(uid).gid(gid);
+    }
+    cmd.spawn().ok()
+}
+
+fn wait_for_path(path: &Path, timeout: Duration, poll: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(poll);
+    }
+}
+
 impl ScreencastPortalService {
     /// Install `/usr/local/bin/rsl-screencast-portal` and start per-user `dbus-daemon`,
-    /// `pipewire`, and the ScreenCast portal when the required binaries are present.
+    /// `pipewire`, `wireplumber`, and the ScreenCast portal when the required binaries exist.
     pub fn start(runtime_dir: &Path, uid: u32, gid: u32, start_portal: bool) -> io::Result<Self> {
         let mut children = Vec::new();
         let bus_path = runtime_dir.join("bus");
         let dbus_addr = session_dbus_address(runtime_dir);
+        let addr_arg = format!("--address={dbus_addr}");
 
         if Path::new("/usr/bin/dbus-daemon").exists() {
             let _ = fs::remove_file(&bus_path);
-            let mut cmd = Command::new("/usr/bin/dbus-daemon");
-            cmd.args([
-                "--session",
-                &format!("--address={dbus_addr}"),
-                "--nofork",
-                "--nopidfile",
-            ])
-            .env("XDG_RUNTIME_DIR", runtime_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-            if uid != 0 {
-                cmd.uid(uid).gid(gid);
-            }
-            if let Ok(child) = cmd.spawn() {
+            if let Some(child) = spawn_user_daemon(
+                "/usr/bin/dbus-daemon",
+                &["--session", &addr_arg, "--nofork", "--nopidfile"],
+                runtime_dir,
+                None,
+                uid,
+                gid,
+            ) {
                 children.push(child);
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !bus_path.exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
+                wait_for_path(&bus_path, Duration::from_secs(2), Duration::from_millis(20));
             }
         }
 
@@ -451,57 +509,45 @@ impl ScreencastPortalService {
             let pw_sock = runtime_dir.join("pipewire-0");
             if Path::new("/usr/bin/pipewire").exists() {
                 let _ = fs::remove_file(&pw_sock);
-                let mut cmd = Command::new("/usr/bin/pipewire");
-                cmd.env("XDG_RUNTIME_DIR", runtime_dir)
-                    .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if uid != 0 {
-                    cmd.uid(uid).gid(gid);
-                }
-                if let Ok(child) = cmd.spawn() {
+                if let Some(child) = spawn_user_daemon(
+                    "/usr/bin/pipewire",
+                    &[],
+                    runtime_dir,
+                    Some(&dbus_addr),
+                    uid,
+                    gid,
+                ) {
                     children.push(child);
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while !pw_sock.exists() && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
+                    wait_for_path(&pw_sock, Duration::from_secs(2), Duration::from_millis(25));
                 }
             }
 
-            if pw_sock.exists() && Path::new("/usr/bin/wireplumber").exists() {
-                let mut cmd = Command::new("/usr/bin/wireplumber");
-                cmd.env("XDG_RUNTIME_DIR", runtime_dir)
-                    .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if uid != 0 {
-                    cmd.uid(uid).gid(gid);
-                }
-                if let Ok(child) = cmd.spawn() {
-                    children.push(child);
-                }
+            if pw_sock.exists()
+                && let Some(child) = spawn_user_daemon(
+                    "/usr/bin/wireplumber",
+                    &[],
+                    runtime_dir,
+                    Some(&dbus_addr),
+                    uid,
+                    gid,
+                )
+            {
+                children.push(child);
             }
 
             if bus_path.exists()
                 && pw_sock.exists()
-                && Path::new("/usr/bin/python3").exists()
                 && Path::new(SCREENCAST_PORTAL_BIN).exists()
+                && let Some(child) = spawn_user_daemon(
+                    "/usr/bin/python3",
+                    &[SCREENCAST_PORTAL_BIN],
+                    runtime_dir,
+                    Some(&dbus_addr),
+                    uid,
+                    gid,
+                )
             {
-                let mut cmd = Command::new("/usr/bin/python3");
-                cmd.arg(SCREENCAST_PORTAL_BIN)
-                    .env("XDG_RUNTIME_DIR", runtime_dir)
-                    .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if uid != 0 {
-                    cmd.uid(uid).gid(gid);
-                }
-                if let Ok(child) = cmd.spawn() {
-                    children.push(child);
-                }
+                children.push(child);
             }
         }
 
@@ -531,7 +577,15 @@ pub fn install_portal_script(path: &Path) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
-    fs::write(&tmp, SCREENCAST_PORTAL_SCRIPT)?;
+    let _ = fs::remove_file(&tmp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&tmp)?;
+    file.write_all(SCREENCAST_PORTAL_SCRIPT.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     fs::rename(&tmp, path)?;
     Ok(())
@@ -561,6 +615,10 @@ mod tests {
         assert!(text.contains("max-buffers=2 leaky-type=downstream"));
         assert!(text.contains("NameOwnerChanged"));
         assert!(text.contains("sess.owner != sender"));
+        assert!(text.contains("MAX_SESSIONS = 16"));
+        assert!(text.contains("PW_DUMP_BIN = \"/usr/bin/pw-dump\""));
+        assert!(text.contains("socket.SHUT_RDWR"));
+        assert!(text.contains("portal.close_all()"));
         if Path::new("/usr/bin/python3").exists() {
             let status = Command::new("/usr/bin/python3")
                 .args(["-m", "py_compile"])
