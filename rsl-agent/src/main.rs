@@ -496,15 +496,11 @@ fn main() -> std::io::Result<()> {
         None
     };
 
-    // When hardware VirtIO-Snd (/dev/snd/pcmC0D0p) is present, Linux apps (including Chrome)
-    // play directly through ALSA dmix -> virtio-snd without needing a FIFO bridge or PulseAudio.
-    // Fall back to AudioFifoBridge (+ optional PulseAudio) only on kernels without virtio-snd.
+    // When hardware VirtIO-Snd (/dev/snd/pcmC0D0p) is present, we route PulseAudio directly
+    // to `hw:0,0` with `tsched=0 mmap=0` (avoiding ALSA dmix's freerunning MMAP stall on
+    // virtio-snd). Fall back to AudioFifoBridge only on kernels without virtio-snd.
     #[cfg(target_os = "linux")]
     let has_hw_snd = rsl_agent::interop::has_hardware_sound_card();
-    #[cfg(target_os = "linux")]
-    if has_hw_snd {
-        let _ = fs::remove_dir_all(xdg_runtime_dir.join("pulse"));
-    }
 
     #[cfg(target_os = "linux")]
     let mut _audio_fifo: Option<rsl_agent::interop::AudioFifoBridge> =
@@ -523,11 +519,15 @@ fn main() -> std::io::Result<()> {
         };
 
     // If PulseAudio is installed, auto-start a lightweight user PulseAudio server routing
-    // real-time mixed 48 kHz stereo PCM into `/run/rsl-audio.pcm` (used by Chrome's sandboxed
-    // AudioService and all PulseAudio-native Linux apps).
+    // real-time mixed 48 kHz stereo PCM into VirtIO-Snd (`hw:0,0`, `tsched=0 mmap=0`) when
+    // present, or into `/run/rsl-audio.pcm` FIFO otherwise.
     #[cfg(target_os = "linux")]
     let mut pulseaudio_child: Option<Child> =
-        if _audio_fifo.is_some() && Path::new("/usr/bin/pulseaudio").exists() {
+        if (has_hw_snd || _audio_fifo.is_some())
+            && guest_features.audio
+            && (init_mode || enable_gui)
+            && Path::new("/usr/bin/pulseaudio").exists()
+        {
             use std::os::unix::process::CommandExt;
             let pulse_dir = xdg_runtime_dir.join("pulse");
             let _ = fs::create_dir_all(&pulse_dir);
@@ -547,28 +547,36 @@ fn main() -> std::io::Result<()> {
             let pulse_sock = pulse_dir.join("native");
             let _ = fs::remove_file(&pulse_sock);
             let mut pa_cmd = Command::new("/usr/bin/pulseaudio");
-            pa_cmd
-                .args([
-                    "--daemonize=no",
-                    "--disallow-exit",
-                    "--exit-idle-time=-1",
-                    "--disable-shm=yes",
-                    "-n",
+            pa_cmd.args([
+                "--daemonize=no",
+                "--disallow-exit",
+                "--exit-idle-time=-1",
+                "--disable-shm=yes",
+                "-n",
+                "--load",
+                &format!(
+                    "module-native-protocol-unix auth-anonymous=1 socket={}",
+                    pulse_sock.display()
+                ),
+            ]);
+            if has_hw_snd {
+                pa_cmd.args([
                     "--load",
-                    &format!(
-                        "module-native-protocol-unix auth-anonymous=1 socket={}",
-                        pulse_sock.display()
-                    ),
+                    "module-alsa-sink device=hw:0,0 format=s16le rate=48000 channels=2 tsched=0 mmap=0 sink_name=rsl_sink sink_properties=device.description=RSL_Audio",
+                ]);
+            } else {
+                pa_cmd.args([
                     "--load",
                     &format!(
                         "module-pipe-sink file={} format=s16le rate=48000 channels=2 sink_name=rsl_sink use_system_clock_for_timing=yes",
                         rsl_agent::interop::DEFAULT_AUDIO_FIFO_PATH
                     ),
                 ]);
+            }
             if Path::new("/dev/snd/pcmC0D0c").exists() {
                 pa_cmd.args([
                     "--load",
-                    "module-alsa-source device=hw:0,0 format=s16le rate=48000 channels=2 tsched=0 source_name=rsl_mic source_properties=device.description=RSL_Microphone",
+                    "module-alsa-source device=hw:0,0 format=s16le rate=48000 channels=2 tsched=0 mmap=0 source_name=rsl_mic source_properties=device.description=RSL_Microphone",
                 ]);
             }
             pa_cmd
