@@ -95,14 +95,14 @@ class ScreenStreamProducer:
         s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
         s.settimeout(3.0)
         s.connect((VMADDR_CID_HOST, VSOCK_SCREEN_PORT))
-        hdr = read_exact(s, 16)
+        hdr = read_exact(s, 20)
         if not hdr:
             s.close()
             raise RuntimeError("EOF reading screen capture header")
-        w, h, fps, _fourcc = struct.unpack("<IIII", hdr)
-        if w < 2 or h < 2 or w > 4096 or h > 4096:
+        magic, w, h, fps, _fourcc = struct.unpack("<4sIIII", hdr)
+        if magic != b"RSLV" or w < 2 or h < 2 or w > 4096 or h > 4096:
             s.close()
-            raise RuntimeError(f"invalid screen dimensions {w}x{h}")
+            raise RuntimeError(f"invalid screen header magic={magic!r} dims={w}x{h}")
         self.width = w
         self.height = h
         self.fps = max(1, min(30, fps))
@@ -113,12 +113,16 @@ class ScreenStreamProducer:
             f"appsrc name=src is-live=true format=time do-timestamp=true "
             f"caps=video/x-raw,format=YUY2,width={w},height={h},framerate={self.fps}/1 ! "
             f"videoconvert ! video/x-raw,format=BGRx ! "
-            f"pipewiresink name=sink client-name=rsl-screen "
-            f"stream-properties=\"props,media.class=Video/Source,node.name={self.node_name},"
-            f"node.description='RenkuOS Screen'\""
+            f"pipewiresink name=sink client-name=rsl-screen"
         )
         self.pipeline = Gst.parse_launch(desc)
         self.appsrc = self.pipeline.get_by_name("src")
+        sink = self.pipeline.get_by_name("sink")
+        st = Gst.Structure.new_empty("props")
+        st.set_value("media.class", "Video/Source")
+        st.set_value("node.name", self.node_name)
+        st.set_value("node.description", "RenkuOS Screen")
+        sink.set_property("stream-properties", st)
         self.pipeline.set_state(Gst.State.PLAYING)
 
         self.thread = threading.Thread(target=self._pump_loop, daemon=True)
@@ -352,7 +356,8 @@ impl ScreencastPortalService {
         let bus_path = runtime_dir.join("bus");
         let dbus_addr = session_dbus_address(runtime_dir);
 
-        if Path::new("/usr/bin/dbus-daemon").exists() && !bus_path.exists() {
+        if Path::new("/usr/bin/dbus-daemon").exists() {
+            let _ = fs::remove_file(&bus_path);
             let mut cmd = Command::new("/usr/bin/dbus-daemon");
             cmd.args([
                 "--session",
@@ -379,7 +384,8 @@ impl ScreencastPortalService {
         if start_portal {
             let _ = install_portal_script(Path::new(SCREENCAST_PORTAL_BIN));
             let pw_sock = runtime_dir.join("pipewire-0");
-            if Path::new("/usr/bin/pipewire").exists() && !pw_sock.exists() {
+            if Path::new("/usr/bin/pipewire").exists() {
+                let _ = fs::remove_file(&pw_sock);
                 let mut cmd = Command::new("/usr/bin/pipewire");
                 cmd.env("XDG_RUNTIME_DIR", runtime_dir)
                     .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
