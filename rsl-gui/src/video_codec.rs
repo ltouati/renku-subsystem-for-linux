@@ -3,7 +3,7 @@
 //! and forwarding guest VA-API/codec requests into `renku-venus` (`libvenus_transport.so`)
 //! over zero-copy BAR4 SHM blobs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -21,7 +21,11 @@ use rsl_proto::video_codec::{
 };
 
 const MAX_CODEC_CLIENTS: usize = 8;
-const VENUS_CTRL_DEFAULT_SOCKET: &CStr = c"/var/run/venus/renku-venus.sock";
+/// Disconnect stalled/idle video codec clients after 12 consecutive 5s read timeouts (60s)
+/// so they cannot permanently starve `MAX_CODEC_CLIENTS` slots.
+const MAX_IDLE_READ_TIMEOUTS: u32 = 12;
+const VENUS_CTRL_RUNTIME_SOCKET: &str = "/var/run/venus/renku-venus.sock";
+const VENUS_CTRL_FALLBACK_SOCKET: &str = "/tmp/renku-venus.sock";
 /// Matches `VENUS_CAPSET_ID_VENUS` in `venus_protocol.h` (`VIRGL_RENDERER_CAPSET_VENUS = 4`).
 const VENUS_CAPSET_ID_VENUS: u32 = 4;
 const VENUS_BLOB_MEM_HOST3D: u32 = 2;
@@ -368,6 +372,7 @@ pub struct VenusVideoCodecBackend {
     in_blob: Option<VenusBlob>,
     out_blob: Option<VenusBlob>,
     next_blob_id: u64,
+    decode_dims: HashMap<u32, (u32, u32)>,
 }
 
 // SAFETY: Owned exclusively by a single client worker thread.
@@ -376,16 +381,35 @@ unsafe impl Send for VenusVideoCodecBackend {}
 impl VenusVideoCodecBackend {
     pub fn connect_default() -> Result<Box<dyn VideoCodecBackend>, String> {
         let api = VenusApi::try_load()?;
+        let mut sock_candidates: Vec<String> = Vec::new();
+        if let Ok(env_sock) = std::env::var("RENKU_VENUS_SOCKET")
+            && !env_sock.is_empty()
+        {
+            sock_candidates.push(env_sock);
+        }
+        for s in [VENUS_CTRL_RUNTIME_SOCKET, VENUS_CTRL_FALLBACK_SOCKET] {
+            if !sock_candidates.iter().any(|c| c == s) {
+                sock_candidates.push(s.to_string());
+            }
+        }
+
         let mut client: *mut c_void = ptr::null_mut();
-        let rc = unsafe {
-            (api.connect)(
-                VENUS_CTRL_DEFAULT_SOCKET.as_ptr(),
-                c"rsl-video-codec".as_ptr(),
-                &mut client,
-            )
-        };
-        if rc != 0 || client.is_null() {
-            return Err(format!("venus_client_connect failed ({rc})"));
+        let mut last_rc: c_int = -2;
+        for sock in &sock_candidates {
+            let Ok(csock) = CString::new(sock.as_str()) else {
+                continue;
+            };
+            let mut c: *mut c_void = ptr::null_mut();
+            let rc = unsafe { (api.connect)(csock.as_ptr(), c"rsl-video-codec".as_ptr(), &mut c) };
+            if rc == 0 && !c.is_null() {
+                client = c;
+                last_rc = 0;
+                break;
+            }
+            last_rc = rc;
+        }
+        if last_rc != 0 || client.is_null() {
+            return Err(format!("venus_client_connect failed ({last_rc})"));
         }
         let mut ctx_id = 0u32;
         let rc = unsafe {
@@ -407,6 +431,7 @@ impl VenusVideoCodecBackend {
             in_blob: None,
             out_blob: None,
             next_blob_id: 1,
+            decode_dims: HashMap::new(),
         }))
     }
 
@@ -505,6 +530,12 @@ fn validate_decoded_frame(rsp: &VenusRspVideoDecode, out_blob_size: usize) -> bo
             if rsp.uv_stride == 0 {
                 return false;
             }
+            let Some(y_bytes) = (rsp.stride as u64).checked_mul(rsp.height as u64) else {
+                return false;
+            };
+            if y_bytes > (out_blob_size as u64) {
+                return false;
+            }
             let uv_h = (rsp.height as u64).div_ceil(2);
             let Some(uv_bytes) = (rsp.uv_stride as u64).checked_mul(uv_h) else {
                 return false;
@@ -512,7 +543,9 @@ fn validate_decoded_frame(rsp: &VenusRspVideoDecode, out_blob_size: usize) -> bo
             let Some(end) = (rsp.uv_offset as u64).checked_add(uv_bytes) else {
                 return false;
             };
-            (rsp.stride as u64) >= (rsp.width as u64) && end <= (out_blob_size as u64)
+            (rsp.stride as u64) >= (rsp.width as u64)
+                && (rsp.uv_offset as u64) >= y_bytes
+                && end <= (out_blob_size as u64)
         }
         _ => false,
     }
@@ -553,7 +586,9 @@ impl VideoCodecBackend for VenusVideoCodecBackend {
     }
 
     fn decode_create(&mut self, params: &DecodeCreateParams) -> Result<(u32, u32, u32), i32> {
-        if params.extradata.len() > MAX_CODEC_EXTRADATA
+        if params.codec == 0
+            || !matches!(params.out_pixfmt, PIXFMT_NV12 | PIXFMT_BGRA32)
+            || params.extradata.len() > MAX_CODEC_EXTRADATA
             || params.width == 0
             || params.height == 0
             || params.width > MAX_CODEC_DIM
@@ -595,6 +630,8 @@ impl VideoCodecBackend for VenusVideoCodecBackend {
         if rc != 0 {
             return Err(rc);
         }
+        self.decode_dims
+            .insert(rsp.session_id, (params.width, params.height));
         Ok((rsp.session_id, rsp.hw_active, rsp.out_pixfmt))
     }
 
@@ -625,7 +662,16 @@ impl VideoCodecBackend for VenusVideoCodecBackend {
         } else {
             0
         };
-        let out_needed = 1920 * 1080 * 4;
+        let (w, h) = self
+            .decode_dims
+            .get(&session_id)
+            .copied()
+            .unwrap_or((1920, 1080));
+        let bpp_num: usize = if out_pixfmt == PIXFMT_NV12 { 2 } else { 4 };
+        let out_needed = (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(bpp_num)
+            .clamp(4 * 1024 * 1024, MAX_CODEC_FRAME_BYTES);
         let out_blob = Self::ensure_blob(
             &self.api,
             self.client,
@@ -680,6 +726,7 @@ impl VideoCodecBackend for VenusVideoCodecBackend {
     }
 
     fn decode_destroy(&mut self, session_id: u32) -> Result<(), i32> {
+        self.decode_dims.remove(&session_id);
         let rc = unsafe { (self.api.video_session_destroy)(self.client, session_id) };
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
@@ -688,6 +735,19 @@ impl VideoCodecBackend for VenusVideoCodecBackend {
         let Some(f) = self.api.video_enc_session_create else {
             return Err(-38);
         };
+        if params.codec == 0
+            || !matches!(params.in_pixfmt, PIXFMT_NV12 | PIXFMT_BGRA32)
+            || params.src_width == 0
+            || params.src_height == 0
+            || params.src_width > MAX_CODEC_DIM
+            || params.src_height > MAX_CODEC_DIM
+            || params.enc_width == 0
+            || params.enc_height == 0
+            || params.enc_width > MAX_CODEC_DIM
+            || params.enc_height > MAX_CODEC_DIM
+        {
+            return Err(-22);
+        }
         // Disallow SOURCE_KMS from untrusted guest codec RPC (KMS capture requires explicit consent).
         let safe_flags = params.flags & !(1u32 << 3);
         let cmd = VenusCmdVideoEncSessionCreate {
@@ -881,15 +941,23 @@ impl VideoCodecBridge {
 
         let mut dec_sessions: HashSet<u32> = HashSet::new();
         let mut enc_sessions: HashSet<u32> = HashSet::new();
+        let mut idle_timeouts: u32 = 0;
 
         while !stop.load(Ordering::Acquire) {
             let msg = match read_codec_msg(&mut stream) {
-                Ok(Some(m)) => m,
+                Ok(Some(m)) => {
+                    idle_timeouts = 0;
+                    m
+                }
                 Ok(None) => break,
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
                 {
+                    idle_timeouts = idle_timeouts.saturating_add(1);
+                    if idle_timeouts >= MAX_IDLE_READ_TIMEOUTS {
+                        break;
+                    }
                     continue;
                 }
                 Err(_) => break,
@@ -1311,5 +1379,42 @@ mod tests {
         let destroyed = shared.lock().unwrap().destroyed.clone();
         assert_eq!(destroyed.len(), MAX_CODEC_SESSIONS_PER_CLIENT);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_decoded_frame_bounds_nv12_and_bgra32() {
+        let base_nv12 = VenusRspVideoDecode {
+            decode_status: DECODE_STATUS_FRAME_READY,
+            width: 64,
+            height: 64,
+            stride: 64,
+            uv_offset: 64 * 64,
+            uv_stride: 64,
+            out_pixfmt: PIXFMT_NV12,
+            scanout_token: 0,
+            pts: 0,
+            frame_bytes: 64 * 64 + 64 * 32,
+            interlaced: 0,
+        };
+        assert!(validate_decoded_frame(&base_nv12, 8192));
+
+        // NV12 Y plane overlapping UV plane (uv_offset < stride * height) must fail.
+        let mut overlap = base_nv12;
+        overlap.uv_offset = 64 * 32;
+        assert!(!validate_decoded_frame(&overlap, 8192));
+
+        // NV12 Y plane exceeding out_blob_size must fail even if uv_offset+uv_bytes is small.
+        let mut y_oob = base_nv12;
+        y_oob.stride = 256;
+        assert!(!validate_decoded_frame(&y_oob, 8192));
+
+        // Valid BGRA32 and undersized stride rejection.
+        let mut bgra = base_nv12;
+        bgra.out_pixfmt = PIXFMT_BGRA32;
+        bgra.stride = 64 * 4;
+        bgra.frame_bytes = 64 * 64 * 4;
+        assert!(validate_decoded_frame(&bgra, 16384));
+        bgra.stride = 64 * 4 - 4;
+        assert!(!validate_decoded_frame(&bgra, 16384));
     }
 }
