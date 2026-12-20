@@ -229,6 +229,54 @@ struct Args {
     /// Allow guest access to the host SSH agent over vsock (opt-in; disabled by default)
     #[arg(long)]
     allow_ssh_agent: bool,
+
+    /// Enable host audio & microphone passthrough
+    #[arg(long)]
+    audio: bool,
+
+    /// Enable host webcam passthrough (V4L2 loopback over Vsock :20003)
+    #[arg(long)]
+    webcam: bool,
+
+    /// Enable VirtIO-GPU 3D (VirGL) acceleration
+    #[arg(long)]
+    gpu_3d: bool,
+
+    /// Enable Docker engine autostart inside Linux guest
+    #[arg(long)]
+    docker: bool,
+}
+
+fn resolve_explicit_disk_features(
+    args: &Args,
+    existing: Option<&DistroEntry>,
+) -> (bool, bool, bool, bool) {
+    let audio = args.audio || args.gui || existing.is_some_and(|e| e.enable_audio);
+    let webcam = args.webcam || existing.is_some_and(|e| e.enable_webcam);
+    let gpu_3d = args.gpu_3d || existing.is_some_and(|e| e.enable_gpu_3d);
+    let docker = args.docker || existing.is_some_and(|e| e.enable_docker);
+    (audio, webcam, gpu_3d, docker)
+}
+
+fn append_feature_autostart_args(
+    out: &mut Vec<String>,
+    enable_audio: bool,
+    enable_webcam: bool,
+    enable_gpu_3d: bool,
+    enable_docker: bool,
+) {
+    if enable_audio {
+        out.push("--audio".into());
+    }
+    if enable_webcam {
+        out.push("--webcam".into());
+    }
+    if enable_gpu_3d {
+        out.push("--gpu-3d".into());
+    }
+    if enable_docker {
+        out.push("--docker".into());
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -272,10 +320,12 @@ fn main() -> anyhow::Result<()> {
         let cpus = args.cpus.unwrap_or(1);
         let idle = args.idle_timeout.unwrap_or(60);
         let mut active_name = String::new();
+        let mut matched_entry: Option<DistroEntry> = None;
         if use_registry && !args.no_save_autostart {
             if let Ok(mut reg) = DistroRegistry::load(&config_dir) {
                 if let Some(existing) = reg.list().into_iter().find(|e| e.disk_path == d_abs) {
                     active_name = existing.name.clone();
+                    matched_entry = Some(existing.clone());
                 } else if reg.is_empty() {
                     let name = args.distro.clone();
                     let entry = DistroEntry {
@@ -290,10 +340,10 @@ fn main() -> anyhow::Result<()> {
                         enable_balloon: args.balloon,
                         enable_share: !args.no_share,
                         enable_gui: args.gui,
-                        enable_audio: args.gui,
-                        enable_webcam: false,
-                        enable_gpu_3d: false,
-                        enable_docker: false,
+                        enable_audio: args.audio || args.gui,
+                        enable_webcam: args.webcam,
+                        enable_gpu_3d: args.gpu_3d,
+                        enable_docker: args.docker,
                     };
                     if reg.upsert(entry, true).is_ok() {
                         let _ = reg.save();
@@ -306,7 +356,10 @@ fn main() -> anyhow::Result<()> {
             && let Some(existing) = reg.list().into_iter().find(|e| e.disk_path == d_abs)
         {
             active_name = existing.name.clone();
+            matched_entry = Some(existing.clone());
         }
+        let (feat_audio, feat_webcam, feat_gpu_3d, feat_docker) =
+            resolve_explicit_disk_features(&args, matched_entry.as_ref());
         (
             active_name,
             d_abs,
@@ -318,10 +371,10 @@ fn main() -> anyhow::Result<()> {
             args.balloon,
             !args.no_share,
             args.gui,
-            args.gui,
-            false,
-            false,
-            false,
+            feat_audio,
+            feat_webcam,
+            feat_gpu_3d,
+            feat_docker,
             args.disk_size_gb,
         )
     } else {
@@ -362,18 +415,18 @@ fn main() -> anyhow::Result<()> {
                 entry.enable_share
             },
             default_gui,
-            entry.enable_audio,
-            entry.enable_webcam,
-            entry.enable_gpu_3d,
-            entry.enable_docker,
+            args.audio || entry.enable_audio,
+            args.webcam || entry.enable_webcam,
+            args.gpu_3d || entry.enable_gpu_3d,
+            args.docker || entry.enable_docker,
             entry.disk_size_gb,
         )
     };
 
     let use_vsock = if zero_flag_mode {
-        !args.no_vsock || resolved_gui
+        !args.no_vsock || resolved_gui || resolved_webcam
     } else {
-        args.vsock || resolved_gui
+        args.vsock || resolved_gui || resolved_webcam
     };
     if !resolved_net && !use_vsock {
         anyhow::bail!("--no-net requires --vsock so rsld can reach rsl-agent without a NIC");
@@ -447,6 +500,13 @@ fn main() -> anyhow::Result<()> {
             saved_args.push("--gui-port".into());
             saved_args.push(args.gui_port.to_string());
         }
+        append_feature_autostart_args(
+            &mut saved_args,
+            resolved_audio,
+            resolved_webcam,
+            resolved_gpu_3d,
+            resolved_docker,
+        );
         saved_args.push("--disk-size-gb".into());
         saved_args.push(resolved_disk_gb.to_string());
         saved_args.push("--distro".into());
@@ -589,7 +649,7 @@ fn main() -> anyhow::Result<()> {
                 saved.push("--cloud-init".into());
                 saved.push(ci.to_string_lossy().into_owned());
             }
-            if use_vsock || snap.enable_gui {
+            if use_vsock || snap.enable_gui || snap.enable_webcam {
                 saved.push("--vsock".into());
             }
             if !snap.enable_net {
@@ -605,6 +665,13 @@ fn main() -> anyhow::Result<()> {
                 saved.push("--gui-port".into());
                 saved.push(gui_port_p.to_string());
             }
+            append_feature_autostart_args(
+                &mut saved,
+                snap.enable_audio,
+                snap.enable_webcam,
+                snap.enable_gpu_3d,
+                snap.enable_docker,
+            );
             saved.push("--disk-size-gb".into());
             saved.push(disk_size_gb_p.to_string());
             saved.push("--distro".into());
@@ -739,5 +806,53 @@ mod tests {
             .expect("opt-in flags should parse");
         assert!(opt_in.allow_host_exec);
         assert!(opt_in.allow_ssh_agent);
+    }
+
+    #[test]
+    fn test_rsld_explicit_disk_inherits_distro_features_and_cli_flags() {
+        // Explicit `--disk` with no feature CLI flags must inherit persisted DistroEntry features.
+        let args = Args::try_parse_from(["rsld", "--disk", "/tmp/ubuntu.qcow2", "--gui"])
+            .expect("disk args should parse");
+        let mut entry = DistroEntry::new_managed(Path::new("/tmp"), "ubuntu", "ubuntu");
+        entry.enable_audio = true;
+        entry.enable_webcam = true;
+        entry.enable_gpu_3d = true;
+        entry.enable_docker = true;
+        assert_eq!(
+            resolve_explicit_disk_features(&args, Some(&entry)),
+            (true, true, true, true)
+        );
+
+        // Explicit `--webcam` CLI flag works even without a matching DistroRegistry entry.
+        let cli_webcam =
+            Args::try_parse_from(["rsld", "--disk", "/tmp/ubuntu.qcow2", "--webcam"])
+                .expect("webcam flag should parse");
+        assert_eq!(
+            resolve_explicit_disk_features(&cli_webcam, None),
+            (false, true, false, false)
+        );
+    }
+
+    #[test]
+    fn test_rsld_autostart_args_persist_optional_features() {
+        let mut out = Vec::new();
+        append_feature_autostart_args(&mut out, false, true, false, true);
+        assert_eq!(out, vec!["--webcam".to_string(), "--docker".to_string()]);
+
+        let mut all = Vec::new();
+        append_feature_autostart_args(&mut all, true, true, true, true);
+        assert_eq!(
+            all,
+            vec![
+                "--audio".to_string(),
+                "--webcam".to_string(),
+                "--gpu-3d".to_string(),
+                "--docker".to_string(),
+            ]
+        );
+
+        let mut none = Vec::new();
+        append_feature_autostart_args(&mut none, false, false, false, false);
+        assert!(none.is_empty());
     }
 }

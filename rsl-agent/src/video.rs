@@ -165,6 +165,27 @@ fn v4l2_poll_client_usage(fd: libc::c_int, timeout_ms: libc::c_int) -> Option<u3
     latest
 }
 
+/// Poll `fd` for `POLLIN` up to `timeout_ms`, returning `Ok(true)` when data or hangup/error
+/// is ready to read and `Ok(false)` on timeout or `EINTR`. Polling before calling
+/// `read_video_frame()` prevents short read timeouts from firing mid-frame and desynchronizing
+/// the length-prefixed binary stream.
+fn wait_fd_readable(fd: libc::c_int, timeout_ms: libc::c_int) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let n = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
+    if n < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(n > 0)
+}
+
 /// Nearest-neighbor scale a packed YUYV (`4:2:2`) frame from `(src_w, src_h)` to `(dst_w, dst_h)`.
 /// Both `src_w` and `dst_w` must be even.
 pub fn scale_yuyv(
@@ -310,9 +331,11 @@ impl VideoBridge {
                 }
             };
 
+            // Use a generous 2s read timeout once frame bytes begin arriving so large frames
+            // (e.g., 1280x720 YUYV = 1.8 MiB) never time out mid-frame; idle waits use `poll(2)`.
             let tv = libc::timeval {
-                tv_sec: 0,
-                tv_usec: 150_000,
+                tv_sec: 2,
+                tv_usec: 0,
             };
             unsafe {
                 libc::setsockopt(
@@ -348,6 +371,11 @@ impl VideoBridge {
                         break;
                     }
                 }
+                match wait_fd_readable(stream.as_raw_fd(), 150) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(_) => break,
+                }
                 match read_video_frame(&mut stream, &mut frame_buf) {
                     Ok(Some(n)) => {
                         let expected = (cur_w as usize) * (cur_h as usize) * 2;
@@ -367,11 +395,9 @@ impl VideoBridge {
                         };
                         let _ = dev.write_all(to_write);
                     }
-                    Ok(None) => break,
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::TimedOut => {}
-                    Err(_) => break,
+                    // Break on EOF or any read error (including mid-frame timeout) so we
+                    // reconnect cleanly instead of desynchronizing the length-prefixed stream.
+                    Ok(None) | Err(_) => break,
                 }
             }
             // Dropping `stream` closes the vsock connection and stops host BMediaRecorder.
@@ -420,5 +446,51 @@ mod tests {
         assert_eq!(dst.len(), 2 * 2 * 2);
         assert_eq!(&dst[0..4], &[10, 128, 20, 128]);
         assert_eq!(&dst[4..8], &[200, 128, 210, 128]);
+    }
+
+    #[test]
+    fn test_poll_before_read_video_frame_avoids_midframe_desync() {
+        use std::os::unix::net::UnixStream;
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let frame1 = vec![0x5Au8; 64];
+        let frame2 = vec![0xA5u8; 64];
+        let f1_clone = frame1.clone();
+        let f2_clone = frame2.clone();
+
+        let producer = thread::spawn(move || {
+            // Delay before frame 1 (> poll timeout) so wait_fd_readable returns Ok(false) first.
+            thread::sleep(Duration::from_millis(80));
+            // Split frame 1 across a 200ms mid-frame pause (> old 150ms SO_RCVTIMEO).
+            let len1 = (f1_clone.len() as u32).to_le_bytes();
+            writer.write_all(&len1).unwrap();
+            writer.write_all(&f1_clone[..16]).unwrap();
+            writer.flush().unwrap();
+            thread::sleep(Duration::from_millis(200));
+            writer.write_all(&f1_clone[16..]).unwrap();
+            // Immediately follow with frame 2.
+            let len2 = (f2_clone.len() as u32).to_le_bytes();
+            writer.write_all(&len2).unwrap();
+            writer.write_all(&f2_clone).unwrap();
+            writer.flush().unwrap();
+        });
+
+        // Initial poll before writer sends anything should time out cleanly without consuming bytes.
+        assert!(!wait_fd_readable(reader.as_raw_fd(), 25).unwrap());
+
+        let mut got = Vec::new();
+        while !wait_fd_readable(reader.as_raw_fd(), 50).unwrap() {}
+        assert_eq!(read_video_frame(&mut reader, &mut got).unwrap(), Some(64));
+        assert_eq!(got, frame1);
+
+        while !wait_fd_readable(reader.as_raw_fd(), 50).unwrap() {}
+        assert_eq!(read_video_frame(&mut reader, &mut got).unwrap(), Some(64));
+        assert_eq!(got, frame2);
+
+        producer.join().unwrap();
     }
 }

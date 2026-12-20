@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Headless E2E GUI protocol verifier binary used by `scripts/test_gui_qemu.py` on RenkuOS.
+//! Headless E2E GUI & webcam protocol verifier binary used by `scripts/test_gui_qemu.py`
+//! and `scripts/test_webcam_qemu.py` on RenkuOS.
 
 use std::env;
 use std::fs::{self, File};
@@ -8,23 +9,143 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
+use rsl_gui::video::{VideoCaptureBridge, VideoSource};
 use rsl_proto::gui::{
     BTN_LEFT, GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, read_gui_guest_msg, write_gui_host_msg,
 };
 
-fn main() {
-    let mut unix_path: Option<PathBuf> = None;
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--unix" {
-            unix_path = args.next().map(PathBuf::from);
-        } else if arg == "--shm-area-file" || arg == "--daemon-sock" || arg == "--audio-unix" {
-            let _ = args.next();
+const VIDEO_VERIFIER_WIDTH: u32 = 320;
+const VIDEO_VERIFIER_HEIGHT: u32 = 240;
+const VIDEO_VERIFIER_FPS: u32 = 30;
+const VIDEO_VERIFIER_FRAME_BYTES: usize =
+    (VIDEO_VERIFIER_WIDTH as usize) * (VIDEO_VERIFIER_HEIGHT as usize) * 2;
+/// Deterministic YUYV macropixel pattern `[Y0, U, Y1, V]`.
+const VIDEO_VERIFIER_YUYV_PATTERN: [u8; 4] = [0x5A, 0x80, 0xA5, 0x80];
+
+struct SharedLog {
+    file: Mutex<Option<File>>,
+}
+
+impl SharedLog {
+    fn open(path: &str) -> Arc<Self> {
+        Arc::new(Self {
+            file: Mutex::new(File::create(path).ok()),
+        })
+    }
+
+    fn write_line(&self, line: &str) {
+        if let Ok(mut guard) = self.file.lock()
+            && let Some(ref mut f) = *guard
+        {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
         }
     }
-    let Some(path) = unix_path else {
+}
+
+struct VerifierVideoSource {
+    log: Arc<SharedLog>,
+    connects: AtomicUsize,
+    frames_sent: AtomicUsize,
+}
+
+impl VerifierVideoSource {
+    fn new(log: Arc<SharedLog>) -> Arc<Self> {
+        Arc::new(Self {
+            log,
+            connects: AtomicUsize::new(0),
+            frames_sent: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl VideoSource for VerifierVideoSource {
+    fn start(&self) -> Option<(u32, u32, u32)> {
+        let count = self.connects.fetch_add(1, Ordering::AcqRel) + 1;
+        self.log.write_line(&format!(
+            "VIDEO_VERIFIER_START count={count} size={}x{}",
+            VIDEO_VERIFIER_WIDTH, VIDEO_VERIFIER_HEIGHT
+        ));
+        Some((VIDEO_VERIFIER_WIDTH, VIDEO_VERIFIER_HEIGHT, VIDEO_VERIFIER_FPS))
+    }
+
+    fn read_frame(&self, out: &mut [u8], _timeout_ms: u32) -> (usize, u32, u32) {
+        thread::sleep(Duration::from_millis(33));
+        if out.len() < VIDEO_VERIFIER_FRAME_BYTES {
+            return (0, VIDEO_VERIFIER_WIDTH, VIDEO_VERIFIER_HEIGHT);
+        }
+        let dst = &mut out[..VIDEO_VERIFIER_FRAME_BYTES];
+        for chunk in dst.as_chunks_mut::<4>().0 {
+            *chunk = VIDEO_VERIFIER_YUYV_PATTERN;
+        }
+        let seq = self.frames_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        if seq <= 3 || seq.is_multiple_of(10) {
+            self.log
+                .write_line(&format!("VIDEO_VERIFIER_FRAME seq={seq}"));
+        }
+        (
+            VIDEO_VERIFIER_FRAME_BYTES,
+            VIDEO_VERIFIER_WIDTH,
+            VIDEO_VERIFIER_HEIGHT,
+        )
+    }
+
+    fn stop(&self) {
+        let connects = self.connects.load(Ordering::Acquire);
+        let frames = self.frames_sent.load(Ordering::Acquire);
+        self.log.write_line(&format!(
+            "VIDEO_VERIFIER_STOP connects={connects} frames={frames}"
+        ));
+    }
+}
+
+fn main() {
+    let mut unix_path: Option<PathBuf> = None;
+    let mut video_unix: Option<PathBuf> = None;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--unix" => unix_path = args.next().map(PathBuf::from),
+            "--video-unix" => video_unix = args.next().map(PathBuf::from),
+            "--shm-area-file" | "--daemon-sock" | "--audio-unix" | "--tray-addon" => {
+                let _ = args.next();
+            }
+            "--deskbar" | "--no-clipboard" => {}
+            _ => {}
+        }
+    }
+    if unix_path.is_none() && video_unix.is_none() {
         process::exit(2);
+    }
+
+    let log = SharedLog::open("/tmp/gui_verifier.log");
+
+    let mut _video_bridge = if let Some(vpath) = video_unix {
+        let src = VerifierVideoSource::new(Arc::clone(&log));
+        match VideoCaptureBridge::start(vpath, src) {
+            Ok(bridge) => {
+                log.write_line("VIDEO_VERIFIER_LISTENING");
+                Some(bridge)
+            }
+            Err(_) => {
+                log.write_line("ERR_VIDEO_BIND");
+                process::exit(4);
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(path) = unix_path else {
+        // Video-only mode: keep serving until terminated by rsld / test harness.
+        loop {
+            thread::sleep(Duration::from_secs(1));
+        }
     };
 
     let _ = fs::remove_file(&path);
@@ -32,15 +153,7 @@ fn main() {
         process::exit(3);
     };
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-
-    let mut out = File::create("/tmp/gui_verifier.log").ok();
-    let mut logf = |line: &str| {
-        if let Some(ref mut f) = out {
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
-        }
-    };
-    logf("GUI_VERIFIER_LISTENING");
+    log.write_line("GUI_VERIFIER_LISTENING");
 
     let Ok((mut conn, _)) = listener.accept() else {
         process::exit(6);
@@ -49,7 +162,7 @@ fn main() {
     match read_gui_guest_msg(&mut conn) {
         Ok(GuiGuestMsg::Hello { version }) if version == GUI_PROTOCOL_VERSION => {}
         _ => {
-            logf("ERR_BAD_HELLO");
+            log.write_line("ERR_BAD_HELLO");
             process::exit(7);
         }
     }
@@ -67,7 +180,7 @@ fn main() {
     {
         process::exit(8);
     }
-    logf("GUI_VERIFIER_HELLO_OK");
+    log.write_line("GUI_VERIFIER_HELLO_OK");
 
     let mut wid = 0u32;
     let mut got_create = false;
@@ -89,7 +202,7 @@ fn main() {
                 wid = window_id;
                 if width == 320 && height == 200 && title == "RSL GUI E2E" {
                     got_create = true;
-                    logf("GUI_VERIFIER_CREATE_OK");
+                    log.write_line("GUI_VERIFIER_CREATE_OK");
                 }
             }
             GuiGuestMsg::WindowFrame {
@@ -107,7 +220,7 @@ fn main() {
                     && pixels[o1..o1 + 4] == [0x00, 0xCC, 0xFF, 0xFF]
                 {
                     got_frame = true;
-                    logf("GUI_VERIFIER_FRAME_PIXELS_OK");
+                    log.write_line("GUI_VERIFIER_FRAME_PIXELS_OK");
                 }
                 let _ = write_gui_host_msg(
                     &mut conn,
@@ -140,15 +253,22 @@ fn main() {
             }
             GuiGuestMsg::WindowDestroy { window_id } if window_id == wid => {
                 got_destroy = true;
-                logf("GUI_VERIFIER_DESTROY_OK");
+                log.write_line("GUI_VERIFIER_DESTROY_OK");
             }
             _ => {}
         }
     }
 
     if got_create && got_frame && got_destroy {
-        logf("GUI_VERIFIER_ALL_OK");
+        log.write_line("GUI_VERIFIER_ALL_OK");
+    }
+    if let Some(ref mut vb) = _video_bridge {
+        vb.stop();
     }
     let _ = fs::remove_file(&path);
-    process::exit(if got_create && got_frame && got_destroy { 0 } else { 9 });
+    process::exit(if got_create && got_frame && got_destroy {
+        0
+    } else {
+        9
+    });
 }

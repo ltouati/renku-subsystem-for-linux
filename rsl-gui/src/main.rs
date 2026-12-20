@@ -547,7 +547,16 @@ fn run_platform(cli: CliArgs) {
     });
     let mut video_capture_bridge = cli.video_unix.and_then(|sock| {
         let source = rsl_gui::backend::renku::RenkuVideoSource::new();
-        rsl_gui::video::VideoCaptureBridge::start(sock, source).ok()
+        match rsl_gui::video::VideoCaptureBridge::start(sock.clone(), source) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!(
+                    "rsl-gui: failed to start video capture bridge on '{}': {e}",
+                    sock.display()
+                );
+                None
+            }
+        }
     });
     let tray_addon = resolve_tray_addon(cli.tray_addon);
 

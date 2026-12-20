@@ -348,10 +348,14 @@ impl VmmCliLauncher {
         let mut gchild = gcmd.spawn().map_err(|e| {
             anyhow::anyhow!("Failed to spawn rsl-gui '{}': {e}", gui_bin.display())
         })?;
-        if gui_enabled && !gui_sock.as_os_str().is_empty() {
+        let wait_gui = gui_enabled && !gui_sock.as_os_str().is_empty();
+        let wait_video = cfg.enable_webcam && !video_sock.as_os_str().is_empty();
+        if wait_gui || wait_video {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(1) {
-                if gui_sock.exists() {
+                let gui_ready = !wait_gui || gui_sock.exists();
+                let video_ready = !wait_video || video_sock.exists();
+                if gui_ready && video_ready {
                     break;
                 }
                 if let Ok(Some(status)) = gchild.try_wait() {
