@@ -150,10 +150,12 @@ struct PersistentGui {
     gui_socket: PathBuf,
     audio_socket: PathBuf,
     video_socket: PathBuf,
+    video_codec_socket: PathBuf,
     shm_info: PathBuf,
     gui_enabled: bool,
     audio_enabled: bool,
     webcam_enabled: bool,
+    gpu_3d_enabled: bool,
 }
 
 impl PersistentGui {
@@ -198,6 +200,7 @@ impl PersistentGui {
         audio_in.push(".in");
         let _ = std::fs::remove_file(PathBuf::from(audio_in));
         let _ = std::fs::remove_file(&self.video_socket);
+        let _ = std::fs::remove_file(&self.video_codec_socket);
         let _ = std::fs::remove_file(&self.shm_info);
     }
 }
@@ -280,16 +283,21 @@ impl VmmCliLauncher {
         } else {
             return Ok(None);
         };
-        let (gui_sock, shm_info, audio_sock, video_sock) =
+        let (gui_sock, shm_info, audio_sock, video_sock, video_codec_sock) =
             if let Some(vsock_path) = cfg.vsock_socket.as_ref() {
                 (
                     gui_vsock_socket_path(vsock_path, cfg.gui_port),
                     gui_shm_info_path(vsock_path),
                     interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_AUDIO_PORT),
                     interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_VIDEO_PORT),
+                    interop_vsock_socket_path(
+                        vsock_path,
+                        rsl_proto::video_codec::DEFAULT_VIDEO_CODEC_VSOCK_PORT,
+                    ),
                 )
             } else {
                 (
+                    PathBuf::new(),
                     PathBuf::new(),
                     PathBuf::new(),
                     PathBuf::new(),
@@ -305,6 +313,7 @@ impl VmmCliLauncher {
                 && pg.gui_enabled == gui_enabled
                 && pg.audio_enabled == cfg.enable_audio
                 && pg.webcam_enabled == cfg.enable_webcam
+                && pg.gpu_3d_enabled == cfg.enable_gpu_3d
             {
                 return Ok((gui_enabled && !shm_info.as_os_str().is_empty()).then_some(shm_info));
             }
@@ -339,6 +348,11 @@ impl VmmCliLauncher {
         } else if !video_sock.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&video_sock);
         }
+        if cfg.enable_gpu_3d && !video_codec_sock.as_os_str().is_empty() {
+            gcmd.arg("--video-codec-unix").arg(&video_codec_sock);
+        } else if !video_codec_sock.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&video_codec_sock);
+        }
         if let Some(ds) = daemon_sock.as_ref() {
             gcmd.arg("--daemon-sock").arg(ds).arg("--deskbar");
         }
@@ -351,13 +365,15 @@ impl VmmCliLauncher {
         let wait_gui = gui_enabled && !gui_sock.as_os_str().is_empty();
         let wait_audio = cfg.enable_audio && !audio_sock.as_os_str().is_empty();
         let wait_video = cfg.enable_webcam && !video_sock.as_os_str().is_empty();
-        if wait_gui || wait_audio || wait_video {
+        let wait_vcodec = cfg.enable_gpu_3d && !video_codec_sock.as_os_str().is_empty();
+        if wait_gui || wait_audio || wait_video || wait_vcodec {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(1) {
                 let gui_ready = !wait_gui || gui_sock.exists();
                 let audio_ready = !wait_audio || audio_sock.exists();
                 let video_ready = !wait_video || video_sock.exists();
-                if gui_ready && audio_ready && video_ready {
+                let vcodec_ready = !wait_vcodec || video_codec_sock.exists();
+                if gui_ready && audio_ready && video_ready && vcodec_ready {
                     break;
                 }
                 if let Ok(Some(status)) = gchild.try_wait() {
@@ -375,10 +391,12 @@ impl VmmCliLauncher {
             gui_socket: gui_sock,
             audio_socket: audio_sock,
             video_socket: video_sock,
+            video_codec_socket: video_codec_sock,
             shm_info: shm_info.clone(),
             gui_enabled,
             audio_enabled: cfg.enable_audio,
             webcam_enabled: cfg.enable_webcam,
+            gpu_3d_enabled: cfg.enable_gpu_3d,
         });
         Ok((gui_enabled && !shm_info.as_os_str().is_empty()).then_some(shm_info))
     }
@@ -938,10 +956,12 @@ mod tests {
             gui_socket: PathBuf::new(),
             audio_socket: PathBuf::new(),
             video_socket: PathBuf::new(),
+            video_codec_socket: PathBuf::new(),
             shm_info: PathBuf::new(),
             gui_enabled: false,
             audio_enabled: false,
             webcam_enabled: false,
+            gpu_3d_enabled: false,
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         while pg.is_alive() && Instant::now() < deadline {

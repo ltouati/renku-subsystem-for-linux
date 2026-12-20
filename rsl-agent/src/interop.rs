@@ -83,7 +83,108 @@ pub fn maybe_dispatch_multicall(args: &[String]) -> Option<i32> {
         "wl-copy" => Some(cmd_wl_copy(rest)),
         "wl-paste" => Some(cmd_wl_paste(rest)),
         "rsl-audio-play" => Some(cmd_audio_play(rest)),
+        "rsl-video-codec" => Some(cmd_video_codec(rest)),
         _ => None,
+    }
+}
+
+fn cmd_video_codec(args: &[String]) -> i32 {
+    use rsl_proto::video_codec::{
+        CODEC_H264, DEFAULT_VIDEO_CODEC_VSOCK_PORT, PIXFMT_NV12, VideoCodecMsg, format_codec_mask,
+        read_codec_msg, write_codec_msg,
+    };
+
+    let sub = args.first().map(String::as_str).unwrap_or("caps");
+    let mut stream = match connect_host_vsock(DEFAULT_VIDEO_CODEC_VSOCK_PORT) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rsl-video-codec: failed to connect to host vsock:{DEFAULT_VIDEO_CODEC_VSOCK_PORT}: {e}");
+            return 1;
+        }
+    };
+
+    match sub {
+        "caps" => {
+            if let Err(e) = write_codec_msg(&mut stream, &VideoCodecMsg::QueryCaps) {
+                eprintln!("rsl-video-codec: write failed: {e}");
+                return 1;
+            }
+            match read_codec_msg(&mut stream) {
+                Ok(Some(VideoCodecMsg::CapsRsp(c))) => {
+                    println!(
+                        "decode: hw={} driver='{}' codecs={} max={}x{} flags=0x{:x}",
+                        c.hw_decode_backend,
+                        c.decode_driver,
+                        format_codec_mask(c.decode_codec_mask),
+                        c.decode_max_width,
+                        c.decode_max_height,
+                        c.decode_flags,
+                    );
+                    println!(
+                        "encode: hw={} driver='{}' codecs={} max={}x{} flags=0x{:x}",
+                        c.hw_encode_backend,
+                        c.encode_driver,
+                        format_codec_mask(c.encode_codec_mask),
+                        c.encode_max_width,
+                        c.encode_max_height,
+                        c.encode_flags,
+                    );
+                    0
+                }
+                Ok(Some(VideoCodecMsg::Error { code, message })) => {
+                    eprintln!("rsl-video-codec: host error ({code}): {message}");
+                    1
+                }
+                Ok(other) => {
+                    eprintln!("rsl-video-codec: unexpected reply: {other:?}");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("rsl-video-codec: read failed: {e}");
+                    1
+                }
+            }
+        }
+        "selftest" => {
+            let create = VideoCodecMsg::DecodeCreate {
+                codec: CODEC_H264,
+                width: 640,
+                height: 360,
+                out_pixfmt: PIXFMT_NV12,
+                extradata: Vec::new(),
+            };
+            if let Err(e) = write_codec_msg(&mut stream, &create) {
+                eprintln!("rsl-video-codec: write failed: {e}");
+                return 1;
+            }
+            let sid = match read_codec_msg(&mut stream) {
+                Ok(Some(VideoCodecMsg::SessionCreated {
+                    session_id,
+                    hw_active,
+                    negotiated_pixfmt,
+                })) => {
+                    println!(
+                        "decode_session: id={session_id} hw_active={hw_active} pixfmt={negotiated_pixfmt}"
+                    );
+                    session_id
+                }
+                Ok(Some(VideoCodecMsg::Error { code, message })) => {
+                    eprintln!("rsl-video-codec: decode_create failed ({code}): {message}");
+                    return 1;
+                }
+                other => {
+                    eprintln!("rsl-video-codec: unexpected create reply: {other:?}");
+                    return 1;
+                }
+            };
+            let _ = write_codec_msg(&mut stream, &VideoCodecMsg::DecodeDestroy { session_id: sid });
+            let _ = read_codec_msg(&mut stream);
+            0
+        }
+        _ => {
+            eprintln!("Usage: rsl-video-codec [caps | selftest]");
+            2
+        }
     }
 }
 
@@ -451,6 +552,7 @@ pub fn install_guest_interop_shims(agent_path: &Path, audio_enabled: bool) {
         "renku-run",
         "rsl-clip",
         "rsl-audio-play",
+        "rsl-video-codec",
     ];
     for name in always_links {
         let link = bin_dir.join(name);

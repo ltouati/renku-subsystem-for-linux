@@ -17,6 +17,7 @@ struct CliArgs {
     daemon_sock: Option<PathBuf>,
     audio_unix: Option<PathBuf>,
     video_unix: Option<PathBuf>,
+    video_codec_unix: Option<PathBuf>,
     deskbar: bool,
     no_clipboard: bool,
     tray_addon: Option<PathBuf>,
@@ -32,6 +33,7 @@ fn parse_args() -> CliArgs {
     let mut daemon_sock: Option<PathBuf> = None;
     let mut audio_unix: Option<PathBuf> = None;
     let mut video_unix: Option<PathBuf> = None;
+    let mut video_codec_unix: Option<PathBuf> = None;
     let mut deskbar = false;
     let mut no_clipboard = false;
     let mut tray_addon: Option<PathBuf> = None;
@@ -69,6 +71,11 @@ fn parse_args() -> CliArgs {
             "--video-unix" => {
                 if let Some(p) = args.next() {
                     video_unix = Some(PathBuf::from(p));
+                }
+            }
+            "--video-codec-unix" => {
+                if let Some(p) = args.next() {
+                    video_codec_unix = Some(PathBuf::from(p));
                 }
             }
             "--deskbar" => {
@@ -114,6 +121,7 @@ fn parse_args() -> CliArgs {
         daemon_sock,
         audio_unix,
         video_unix,
+        video_codec_unix,
         deskbar,
         no_clipboard,
         tray_addon,
@@ -558,6 +566,20 @@ fn run_platform(cli: CliArgs) {
             }
         }
     });
+    let mut video_codec_bridge = cli.video_codec_unix.and_then(|sock| {
+        let factory: rsl_gui::video_codec::CodecBackendFactory =
+            Arc::new(rsl_gui::video_codec::VenusVideoCodecBackend::connect_default);
+        match rsl_gui::video_codec::VideoCodecBridge::start(sock.clone(), factory) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!(
+                    "rsl-gui: failed to start video codec bridge on '{}': {e}",
+                    sock.display()
+                );
+                None
+            }
+        }
+    });
     let tray_addon = resolve_tray_addon(cli.tray_addon);
 
     let handler: Arc<dyn GuiEventHandler> = Arc::new(AppEventHandler {
@@ -578,6 +600,9 @@ fn run_platform(cli: CliArgs) {
     }
     if let Some(ref mut vcb) = video_capture_bridge {
         vcb.stop();
+    }
+    if let Some(ref mut vcodec) = video_codec_bridge {
+        vcodec.stop();
     }
     if let Some(ref ctrl) = control {
         ctrl.stop();

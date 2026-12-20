@@ -3,6 +3,7 @@
 
 pub mod gui;
 pub mod interop;
+pub mod video_codec;
 
 use std::io::{self, ErrorKind, Read, Write};
 

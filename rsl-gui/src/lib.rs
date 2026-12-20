@@ -8,3 +8,4 @@ pub mod keymap;
 pub mod session;
 pub mod shm;
 pub mod video;
+pub mod video_codec;
