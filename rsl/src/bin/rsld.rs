@@ -258,6 +258,24 @@ fn resolve_explicit_disk_features(
     (audio, webcam, gpu_3d, docker)
 }
 
+fn resolve_registry_audio(args: &Args, entry: &DistroEntry) -> bool {
+    args.audio || args.gui || entry.enable_audio
+}
+
+fn resolve_use_vsock(
+    zero_flag_mode: bool,
+    args: &Args,
+    resolved_gui: bool,
+    resolved_audio: bool,
+    resolved_webcam: bool,
+) -> bool {
+    if zero_flag_mode {
+        !args.no_vsock || resolved_gui || resolved_audio || resolved_webcam
+    } else {
+        args.vsock || resolved_gui || resolved_audio || resolved_webcam
+    }
+}
+
 fn append_feature_autostart_args(
     out: &mut Vec<String>,
     enable_audio: bool,
@@ -415,7 +433,7 @@ fn main() -> anyhow::Result<()> {
                 entry.enable_share
             },
             default_gui,
-            args.audio || entry.enable_audio,
+            resolve_registry_audio(&args, &entry),
             args.webcam || entry.enable_webcam,
             args.gpu_3d || entry.enable_gpu_3d,
             args.docker || entry.enable_docker,
@@ -423,11 +441,13 @@ fn main() -> anyhow::Result<()> {
         )
     };
 
-    let use_vsock = if zero_flag_mode {
-        !args.no_vsock || resolved_gui || resolved_webcam
-    } else {
-        args.vsock || resolved_gui || resolved_webcam
-    };
+    let use_vsock = resolve_use_vsock(
+        zero_flag_mode,
+        &args,
+        resolved_gui,
+        resolved_audio,
+        resolved_webcam,
+    );
     if !resolved_net && !use_vsock {
         anyhow::bail!("--no-net requires --vsock so rsld can reach rsl-agent without a NIC");
     }
@@ -649,7 +669,7 @@ fn main() -> anyhow::Result<()> {
                 saved.push("--cloud-init".into());
                 saved.push(ci.to_string_lossy().into_owned());
             }
-            if use_vsock || snap.enable_gui || snap.enable_webcam {
+            if use_vsock || snap.enable_gui || snap.enable_audio || snap.enable_webcam {
                 saved.push("--vsock".into());
             }
             if !snap.enable_net {
@@ -854,5 +874,24 @@ mod tests {
         let mut none = Vec::new();
         append_feature_autostart_args(&mut none, false, false, false, false);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn test_rsld_zero_flag_gui_implies_audio_and_audio_enables_vsock() {
+        let entry = DistroEntry::new_managed(Path::new("/tmp"), "ubuntu", "ubuntu");
+        assert!(!entry.enable_audio);
+
+        // Zero-flag `rsld --gui` must enable audio even when distros.conf has enable_audio=false.
+        let gui_args = Args::try_parse_from(["rsld", "--gui"]).expect("gui args should parse");
+        assert!(resolve_registry_audio(&gui_args, &entry));
+
+        // Explicit `--audio` without `--gui`/`--webcam` must enable vsock in both modes.
+        let audio_only_disk =
+            Args::try_parse_from(["rsld", "--disk", "/tmp/u.qcow2", "--audio"]).unwrap();
+        assert!(resolve_use_vsock(false, &audio_only_disk, false, true, false));
+
+        let audio_only_no_vsock =
+            Args::try_parse_from(["rsld", "--no-vsock", "--audio"]).unwrap();
+        assert!(resolve_use_vsock(true, &audio_only_no_vsock, false, true, false));
     }
 }

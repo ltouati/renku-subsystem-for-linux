@@ -424,8 +424,9 @@ fn main() -> std::io::Result<()> {
 
     let default_user = if init_mode {
         let u = bootstrap_guest_init();
+        let boot_features = rsl_agent::features::GuestFeatures::from_proc_cmdline();
         let agent_bin = env::current_exe().unwrap_or_else(|_| PathBuf::from("/sbin/rsl-agent"));
-        rsl_agent::interop::install_guest_interop_shims(&agent_bin);
+        rsl_agent::interop::install_guest_interop_shims(&agent_bin, boot_features.audio);
         if run_pid1_reaper_if_needed() {
             return Ok(());
         }

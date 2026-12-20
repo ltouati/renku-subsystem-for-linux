@@ -349,13 +349,15 @@ impl VmmCliLauncher {
             anyhow::anyhow!("Failed to spawn rsl-gui '{}': {e}", gui_bin.display())
         })?;
         let wait_gui = gui_enabled && !gui_sock.as_os_str().is_empty();
+        let wait_audio = cfg.enable_audio && !audio_sock.as_os_str().is_empty();
         let wait_video = cfg.enable_webcam && !video_sock.as_os_str().is_empty();
-        if wait_gui || wait_video {
+        if wait_gui || wait_audio || wait_video {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(1) {
                 let gui_ready = !wait_gui || gui_sock.exists();
+                let audio_ready = !wait_audio || audio_sock.exists();
                 let video_ready = !wait_video || video_sock.exists();
-                if gui_ready && video_ready {
+                if gui_ready && audio_ready && video_ready {
                     break;
                 }
                 if let Ok(Some(status)) = gchild.try_wait() {
