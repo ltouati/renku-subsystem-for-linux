@@ -896,6 +896,72 @@ impl PreExecCreds {
     }
 }
 
+/// Returns `true` when the guest `virtio-gpu` PCI device advertises
+/// `VIRTIO_GPU_F_CONTEXT_INIT` (feature bit 4), indicating native host-visible
+/// `CAPSET_VENUS` hardware Vulkan is active.
+#[cfg(target_os = "linux")]
+fn has_virtio_gpu_venus_context_init() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/bus/virtio/drivers/virtio_gpu") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let feat_path = entry.path().join("features");
+        if let Ok(bits) = std::fs::read_to_string(feat_path)
+            && bits.trim().as_bytes().get(4) == Some(&b'1')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inject WebGL + WebGPU flags for Chromium-family browsers while preserving
+/// explicit caller overrides and `--help`/`--version` invocations.
+pub fn augment_browser_gpu_args(argv: &[String], has_hw_venus: bool) -> Vec<String> {
+    let Some(prog) = argv.first() else {
+        return Vec::new();
+    };
+    let basename = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let is_chromium = matches!(
+        basename,
+        "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+    );
+    if !is_chromium
+        || argv
+            .iter()
+            .skip(1)
+            .any(|a| matches!(a.as_str(), "--version" | "-v" | "--help" | "-h"))
+    {
+        return argv.to_vec();
+    }
+    let mut out = Vec::with_capacity(argv.len() + 3);
+    out.push(prog.clone());
+    let has_flag = |f: &str| argv.iter().skip(1).any(|a| a == f || a.starts_with(&format!("{f}=")));
+    if !has_flag("--enable-unsafe-webgpu") {
+        out.push("--enable-unsafe-webgpu".to_string());
+    }
+    if has_hw_venus {
+        if !has_flag("--ignore-gpu-blocklist") {
+            out.push("--ignore-gpu-blocklist".to_string());
+        }
+    } else if !has_flag("--enable-unsafe-swiftshader") && !has_flag("--ignore-gpu-blocklist") {
+        out.push("--enable-unsafe-swiftshader".to_string());
+    }
+    out.extend(argv.iter().skip(1).cloned());
+    out
+}
+
 fn build_base_command(
     argv: &[String],
     env: &[(String, String)],
@@ -903,7 +969,12 @@ fn build_base_command(
     session_user: Option<&user::GuestUser>,
     xdg_runtime_dir: Option<&Path>,
 ) -> io::Result<Command> {
-    let prog = argv
+    #[cfg(target_os = "linux")]
+    let has_hw_venus = has_virtio_gpu_venus_context_init();
+    #[cfg(not(target_os = "linux"))]
+    let has_hw_venus = false;
+    let effective_argv = augment_browser_gpu_args(argv, has_hw_venus);
+    let prog = effective_argv
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
     #[cfg(target_os = "linux")]
@@ -915,17 +986,17 @@ fn build_base_command(
     {
         let mut c = Command::new("/usr/bin/nsenter");
         c.args(["-t", &sd_pid.to_string(), "-p", "-m", "--", prog.as_str()]);
-        c.args(&argv[1..]);
+        c.args(&effective_argv[1..]);
         c
     } else {
         let mut c = Command::new(prog);
-        c.args(&argv[1..]);
+        c.args(&effective_argv[1..]);
         c
     };
     #[cfg(not(target_os = "linux"))]
     let mut cmd = {
         let mut c = Command::new(prog);
-        c.args(&argv[1..]);
+        c.args(&effective_argv[1..]);
         c
     };
 
@@ -993,6 +1064,9 @@ fn build_base_command(
         let ssh_sock = Path::new(interop::DEFAULT_SSH_AGENT_GUEST_SOCK);
         if ssh_sock.exists() {
             cmd.env("SSH_AUTH_SOCK", ssh_sock);
+        }
+        if !has_hw_venus && Path::new("/usr/share/vulkan/icd.d/lvp_icd.json").exists() {
+            cmd.env("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1788,5 +1862,44 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_augment_browser_gpu_args_hw_venus_and_swiftshader_fallback() {
+        let chrome = vec!["/usr/bin/google-chrome-stable".to_string(), "https://example.com".to_string()];
+        // Without hardware Venus: WebGPU + SwiftShader WebGL/WebGPU fallback
+        let sw = augment_browser_gpu_args(&chrome, false);
+        assert_eq!(
+            sw,
+            vec![
+                "/usr/bin/google-chrome-stable",
+                "--enable-unsafe-webgpu",
+                "--enable-unsafe-swiftshader",
+                "https://example.com",
+            ]
+        );
+        // With hardware Venus: WebGPU + ignore GPU blocklist (no SwiftShader forced)
+        let hw = augment_browser_gpu_args(&chrome, true);
+        assert_eq!(
+            hw,
+            vec![
+                "/usr/bin/google-chrome-stable",
+                "--enable-unsafe-webgpu",
+                "--ignore-gpu-blocklist",
+                "https://example.com",
+            ]
+        );
+        // Non-browser commands and --version are untouched
+        let sh = vec!["/bin/bash".to_string(), "-l".to_string()];
+        assert_eq!(augment_browser_gpu_args(&sh, false), sh);
+        let ver = vec!["google-chrome".to_string(), "--version".to_string()];
+        assert_eq!(augment_browser_gpu_args(&ver, false), ver);
+        // Existing caller flags are not duplicated
+        let custom = vec![
+            "chromium".to_string(),
+            "--enable-unsafe-webgpu".to_string(),
+            "--enable-unsafe-swiftshader".to_string(),
+        ];
+        assert_eq!(augment_browser_gpu_args(&custom, false), custom);
     }
 }
