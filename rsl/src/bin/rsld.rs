@@ -218,9 +218,17 @@ struct Args {
     #[arg(long)]
     user: Option<String>,
 
-    /// Disable guest-to-host command execution (`renku-run`) while keeping `renku-open` and clipboard sync
+    /// Allow guest-to-host command execution (`renku-run`) (opt-in; disabled by default)
+    #[arg(long)]
+    allow_host_exec: bool,
+
+    /// Legacy no-op flag: guest-to-host command execution (`renku-run`) is now disabled by default
     #[arg(long)]
     no_host_exec: bool,
+
+    /// Allow guest access to the host SSH agent over vsock (opt-in; disabled by default)
+    #[arg(long)]
+    allow_ssh_agent: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -461,8 +469,12 @@ fn main() -> anyhow::Result<()> {
             saved_args.push("--user".into());
             saved_args.push(u.clone());
         }
-        if args.no_host_exec {
-            saved_args.push("--no-host-exec".into());
+        let allow_host_exec = args.allow_host_exec && !args.no_host_exec;
+        if allow_host_exec {
+            saved_args.push("--allow-host-exec".into());
+        }
+        if args.allow_ssh_agent {
+            saved_args.push("--allow-ssh-agent".into());
         }
         if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
             let _ = write_daemon_autostart_script(
@@ -520,7 +532,8 @@ fn main() -> anyhow::Result<()> {
         let rootfs_tar_p = rootfs_tar_abs.clone();
         let import_raw_p = import_raw_abs.clone();
         let user_p = args.user.clone();
-        let no_host_exec_p = args.no_host_exec;
+        let allow_host_exec_p = args.allow_host_exec && !args.no_host_exec;
+        let allow_ssh_agent_p = args.allow_ssh_agent;
         let cfg_dir_p = config_dir.clone();
         Some(Arc::new(move |snap: &rsl_proto::VmConfigSnapshot| {
             // Also persist updated resources to the active distro entry in distros.conf.
@@ -614,8 +627,11 @@ fn main() -> anyhow::Result<()> {
                 saved.push("--user".into());
                 saved.push(u.clone());
             }
-            if no_host_exec_p {
-                saved.push("--no-host-exec".into());
+            if allow_host_exec_p {
+                saved.push("--allow-host-exec".into());
+            }
+            if allow_ssh_agent_p {
+                saved.push("--allow-ssh-agent".into());
             }
             if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
                 let _ = write_daemon_autostart_script(
@@ -670,7 +686,8 @@ fn main() -> anyhow::Result<()> {
         on_config_updated,
         active_distro,
         config_dir: use_registry.then_some(config_dir),
-        allow_host_exec: !args.no_host_exec,
+        allow_host_exec: args.allow_host_exec && !args.no_host_exec,
+        allow_ssh_agent: args.allow_ssh_agent,
     }));
 
     let idle_timeout = if resolved_idle == 0 {
@@ -700,4 +717,27 @@ fn main() -> anyhow::Result<()> {
 
     daemon.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rsld_defaults_disable_host_exec_and_ssh_agent() {
+        let args = Args::try_parse_from(["rsld"]).expect("default rsld args should parse");
+        assert!(
+            !args.allow_host_exec,
+            "allow_host_exec must default to false"
+        );
+        assert!(
+            !args.allow_ssh_agent,
+            "allow_ssh_agent must default to false"
+        );
+
+        let opt_in = Args::try_parse_from(["rsld", "--allow-host-exec", "--allow-ssh-agent"])
+            .expect("opt-in flags should parse");
+        assert!(opt_in.allow_host_exec);
+        assert!(opt_in.allow_ssh_agent);
+    }
 }

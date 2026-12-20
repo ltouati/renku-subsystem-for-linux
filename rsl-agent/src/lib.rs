@@ -971,6 +971,10 @@ fn build_base_command(
         if x0_sock.exists() {
             cmd.env("DISPLAY", ":0");
         }
+        let xauth = xdg_dir.join("Xauthority");
+        if xauth.is_file() {
+            cmd.env("XAUTHORITY", &xauth);
+        }
         let pulse_dir = xdg_dir.join("pulse");
         let pulse_sock = pulse_dir.join("native");
         if pulse_sock.exists()
@@ -1746,5 +1750,35 @@ mod tests {
 
         sh.request_shutdown();
         join.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_base_command_exports_xauthority_when_present() {
+        let dir = std::env::temp_dir().join(format!("rsl-agent-xauth-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xauth = dir.join("Xauthority");
+        std::fs::write(&xauth, b"dummy").unwrap();
+
+        let cmd = build_base_command(
+            &["/bin/sh".into(), "-c".into(), "true".into()],
+            &[],
+            "/",
+            None,
+            Some(&dir),
+        )
+        .unwrap();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.iter().any(|(k, v)| {
+                *k == std::ffi::OsStr::new("XAUTHORITY") && *v == Some(xauth.as_os_str())
+            }),
+            "expected XAUTHORITY={} in command env, got {:?}",
+            xauth.display(),
+            envs
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

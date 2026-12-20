@@ -44,7 +44,7 @@ pub struct RenkuHostExecutor {
 impl Default for RenkuHostExecutor {
     fn default() -> Self {
         Self {
-            allow_host_exec: true,
+            allow_host_exec: false,
             cmd_timeout: DEFAULT_HOST_CMD_TIMEOUT,
         }
     }
@@ -676,6 +676,14 @@ mod tests {
 
         srv.stop();
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn test_renku_host_executor_default_denies_host_exec() {
+        let exec = RenkuHostExecutor::default();
+        assert!(!exec.allow_host_exec);
+        let err = exec.run_host_command("echo", &["hi".into()], None).unwrap_err();
+        assert!(err.contains("disabled"));
     }
 
     #[test]

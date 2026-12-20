@@ -138,12 +138,15 @@ pub struct VmmCliConfig {
     pub active_distro: String,
     /// Config directory containing `distros.conf` (optional; enables multi-distro listing & switching).
     pub config_dir: Option<PathBuf>,
-    /// Allow guest-to-host command execution via `renku-run` (default `true`).
+    /// Allow guest-to-host command execution via `renku-run` (default `false`, opt-in).
     pub allow_host_exec: bool,
+    /// Allow guest access to the host SSH agent via vsock bridge (default `false`, opt-in).
+    pub allow_ssh_agent: bool,
 }
 
 struct PersistentGui {
     child: Child,
+    reaped: bool,
     gui_socket: PathBuf,
     audio_socket: PathBuf,
     video_socket: PathBuf,
@@ -155,24 +158,39 @@ struct PersistentGui {
 
 impl PersistentGui {
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        if self.reaped {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.reaped = true;
+                false
+            }
+        }
     }
 
     fn stop(&mut self) {
-        // Ask rsl-gui gracefully via SIGTERM first so it cleanly removes its Deskbar tray item.
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
-                break;
+        if !self.reaped && self.is_alive() {
+            // Ask rsl-gui gracefully via SIGTERM first so it cleanly removes its Deskbar tray item.
+            unsafe {
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
             }
-            thread::sleep(Duration::from_millis(20));
-        }
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    self.reaped = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !self.reaped {
+                if matches!(self.child.try_wait(), Ok(None)) {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+                self.reaped = true;
+            }
         }
         let _ = std::fs::remove_file(&self.gui_socket);
         let _ = std::fs::remove_file(&self.audio_socket);
@@ -205,8 +223,8 @@ impl VmmCliLauncher {
     }
 
     fn ensure_interop_server(&self) {
-        let (vsock_path, allow_host_exec) = match self.cfg.read() {
-            Ok(c) => (c.vsock_socket.clone(), c.allow_host_exec),
+        let (vsock_path, allow_host_exec, allow_ssh_agent) = match self.cfg.read() {
+            Ok(c) => (c.vsock_socket.clone(), c.allow_host_exec, c.allow_ssh_agent),
             Err(_) => return,
         };
         let Some(vsock_path) = vsock_path else {
@@ -215,20 +233,20 @@ impl VmmCliLauncher {
         let Ok(mut slot) = self.interop_server.lock() else {
             return;
         };
-        if slot.is_some() {
-            return;
-        }
-        let sock =
-            interop_vsock_socket_path(&vsock_path, rsl_proto::interop::DEFAULT_INTEROP_PORT);
-        let exec = Arc::new(RenkuHostExecutor {
-            allow_host_exec,
-            ..RenkuHostExecutor::default()
-        });
-        if let Ok(srv) = InteropServer::start(sock, exec) {
-            *slot = Some(srv);
+        if slot.is_none() {
+            let sock =
+                interop_vsock_socket_path(&vsock_path, rsl_proto::interop::DEFAULT_INTEROP_PORT);
+            let exec = Arc::new(RenkuHostExecutor {
+                allow_host_exec,
+                ..RenkuHostExecutor::default()
+            });
+            if let Ok(srv) = InteropServer::start(sock, exec) {
+                *slot = Some(srv);
+            }
         }
         drop(slot);
-        if let Ok(mut ssh_slot) = self.ssh_agent_bridge.lock()
+        if allow_ssh_agent
+            && let Ok(mut ssh_slot) = self.ssh_agent_bridge.lock()
             && ssh_slot.is_none()
         {
             let ssh_sock = interop_vsock_socket_path(
@@ -347,6 +365,7 @@ impl VmmCliLauncher {
         }
         *slot = Some(PersistentGui {
             child: gchild,
+            reaped: false,
             gui_socket: gui_sock,
             audio_socket: audio_sock,
             video_socket: video_sock,
@@ -388,6 +407,7 @@ impl PortForwardSink for UnixNetCtlSink {
 
 struct ChildRunningVm {
     child: Child,
+    reaped: bool,
     gui_shm_info: Option<PathBuf>,
     addr: SocketAddr,
     endpoint: AgentEndpoint,
@@ -413,14 +433,28 @@ impl RunningVm for ChildRunningVm {
     }
 
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        if self.reaped {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.reaped = true;
+                false
+            }
+        }
     }
 
     fn wait_exit(&mut self, timeout: Duration) {
+        if self.reaped {
+            self.cleanup_shm();
+            return;
+        }
         let start = Instant::now();
         while start.elapsed() < timeout {
             match self.child.try_wait() {
                 Ok(Some(_)) | Err(_) => {
+                    self.reaped = true;
                     self.cleanup_shm();
                     return;
                 }
@@ -430,14 +464,20 @@ impl RunningVm for ChildRunningVm {
     }
 
     fn kill(&mut self) {
-        // Ensure a SIGSTOP-paused child is resumed so SIGKILL / reaping completes immediately.
-        let _ = self.resume();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.reaped && self.is_alive() {
+            // Ensure a SIGSTOP-paused child is resumed so SIGKILL / reaping completes immediately.
+            let _ = self.resume();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
         self.cleanup_shm();
     }
 
     fn pause(&mut self) -> anyhow::Result<()> {
+        if self.reaped || !self.is_alive() {
+            return Err(anyhow::anyhow!("vmm-cli has already exited"));
+        }
         let rc = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGSTOP) };
         if rc != 0 {
             return Err(anyhow::anyhow!(
@@ -449,6 +489,9 @@ impl RunningVm for ChildRunningVm {
     }
 
     fn resume(&mut self) -> anyhow::Result<()> {
+        if self.reaped || !self.is_alive() {
+            return Err(anyhow::anyhow!("vmm-cli has already exited"));
+        }
         let rc = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGCONT) };
         if rc != 0 {
             return Err(anyhow::anyhow!(
@@ -799,6 +842,7 @@ impl VmLauncher for VmmCliLauncher {
 
         Ok(Box::new(ChildRunningVm {
             child,
+            reaped: false,
             gui_shm_info,
             addr,
             endpoint,
@@ -866,5 +910,114 @@ mod tests {
         );
         // Explicit root disables non-root drop.
         assert_eq!(resolve_guest_user_spec(0, 0, "root"), None);
+    }
+
+    #[test]
+    fn test_reaped_child_skips_signals_in_stop_and_kill() {
+        let true_bin = if Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+
+        // 1. PersistentGui: reap /bin/true via is_alive(), then call stop().
+        let child = Command::new(true_bin).spawn().unwrap();
+        let mut pg = PersistentGui {
+            child,
+            reaped: false,
+            gui_socket: PathBuf::new(),
+            audio_socket: PathBuf::new(),
+            video_socket: PathBuf::new(),
+            shm_info: PathBuf::new(),
+            gui_enabled: false,
+            audio_enabled: false,
+            webcam_enabled: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pg.is_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pg.reaped, "PersistentGui should be marked reaped after is_alive() == false");
+        assert!(!pg.is_alive());
+        pg.stop();
+        assert!(pg.reaped);
+
+        // 2. ChildRunningVm: reap /bin/true via is_alive(), then verify pause/resume/kill skip libc::kill().
+        let child2 = Command::new(true_bin).spawn().unwrap();
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let mut vm = ChildRunningVm {
+            child: child2,
+            reaped: false,
+            gui_shm_info: None,
+            addr,
+            endpoint: AgentEndpoint::Tcp(addr),
+            sink: None,
+            route_sink: None,
+        };
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while vm.is_alive() && Instant::now() < deadline2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(vm.reaped, "ChildRunningVm should be marked reaped after is_alive() == false");
+        assert!(!vm.is_alive());
+        assert!(vm.pause().is_err());
+        assert!(vm.resume().is_err());
+        vm.kill();
+        assert!(vm.reaped);
+    }
+
+    #[test]
+    fn test_ssh_agent_bridge_disabled_by_default_in_launcher() {
+        let dir = std::env::temp_dir().join(format!("rsl-launcher-ssh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vsock = dir.join("test.vsock.sock");
+
+        let launcher = VmmCliLauncher::new(VmmCliConfig {
+            vmm_cli: PathBuf::from("/bin/true"),
+            kernel: PathBuf::from("/dev/null"),
+            disk: PathBuf::from("/dev/null"),
+            memory_mib: 512,
+            num_cpus: 1,
+            share_dir: None,
+            cloud_init: None,
+            init_path: "/sbin/rsl-agent".into(),
+            host_agent_port: 19999,
+            guest_agent_port: 19999,
+            net_ctl_socket: None,
+            vsock_socket: Some(vsock.clone()),
+            enable_net: false,
+            enable_balloon: false,
+            enable_audio: false,
+            enable_webcam: false,
+            enable_gpu_3d: false,
+            enable_docker: false,
+            gui_binary: None,
+            gui_port: 20000,
+            log_file: None,
+            provision: None,
+            guest_user: None,
+            default_share_dir: PathBuf::new(),
+            default_gui_binary: PathBuf::new(),
+            on_config_updated: None,
+            active_distro: "ubuntu".into(),
+            config_dir: None,
+            allow_host_exec: false,
+            allow_ssh_agent: false,
+        });
+
+        launcher.ensure_interop_server();
+        assert!(
+            launcher.ssh_agent_bridge.lock().unwrap().is_none(),
+            "SshAgentHostBridge must remain disabled when allow_ssh_agent is false"
+        );
+        let ssh_sock =
+            interop_vsock_socket_path(&vsock, rsl_proto::interop::DEFAULT_SSH_AGENT_PORT);
+        assert!(!ssh_sock.exists());
+
+        if let Some(mut srv) = launcher.interop_server.lock().unwrap().take() {
+            srv.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

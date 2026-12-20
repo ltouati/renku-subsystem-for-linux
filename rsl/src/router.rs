@@ -33,6 +33,8 @@ pub const DEFAULT_HOST_HOSTS_PATH: &str = "/etc/hosts";
 
 const VM_LOOPBACK_IP: Ipv4Addr = Ipv4Addr::new(127, 17, 0, 1);
 const MAX_CONCURRENT_PROXY_CONNS: usize = 256;
+pub const MAX_TOTAL_ROUTE_LISTENERS: usize = 128;
+pub const MAX_ROUTE_LOOPBACK_ALIASES: usize = 128;
 const TUNNEL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 static ACTIVE_PROXY_CONNS: AtomicUsize = AtomicUsize::new(0);
@@ -721,7 +723,8 @@ impl RouteSink for RouteManager {
             return;
         };
 
-        let active_ids: HashSet<&str> = routes.iter().map(|r| r.id.as_str()).collect();
+        let capped_routes = &routes[..routes.len().min(MAX_ROUTE_LOOPBACK_ALIASES)];
+        let active_ids: HashSet<&str> = capped_routes.iter().map(|r| r.id.as_str()).collect();
         st.id_to_ip.retain(|id, _| active_ids.contains(id.as_str()));
 
         let mut desired_aliases: HashSet<Ipv4Addr> = HashSet::new();
@@ -729,8 +732,13 @@ impl RouteSink for RouteManager {
         let mut host_entries: Vec<([u8; 4], Vec<String>)> = Vec::new();
         let mut next_snapshot: Vec<ActiveRouteInfo> = Vec::new();
 
-        for route in routes {
+        for route in capped_routes {
             let host_ip = st.allocate_ip(&route.id, route.target_ip);
+            if desired_aliases.len() >= MAX_ROUTE_LOOPBACK_ALIASES
+                && !desired_aliases.contains(&host_ip)
+            {
+                break;
+            }
             desired_aliases.insert(host_ip);
 
             let mut fqdns: Vec<String> = Vec::new();
@@ -753,29 +761,39 @@ impl RouteSink for RouteManager {
             let mut active_ports = Vec::new();
             for &port in &route.ports {
                 if port != 0 {
-                    desired_listeners.insert(
-                        (host_ip, port),
-                        ListenerTarget {
-                            guest_ip: route.target_ip,
-                            guest_port: port,
-                            is_tls: false,
-                        },
-                    );
-                    active_ports.push(port);
+                    let key = (host_ip, port);
+                    if desired_listeners.len() < MAX_TOTAL_ROUTE_LISTENERS
+                        || desired_listeners.contains_key(&key)
+                    {
+                        desired_listeners.insert(
+                            key,
+                            ListenerTarget {
+                                guest_ip: route.target_ip,
+                                guest_port: port,
+                                is_tls: false,
+                            },
+                        );
+                        active_ports.push(port);
+                    }
                 }
             }
             if self.tls_config.is_some()
                 && let Some(http_port) = pick_auto_https_backend_port(&route.ports)
             {
-                desired_listeners.insert(
-                    (host_ip, 443),
-                    ListenerTarget {
-                        guest_ip: route.target_ip,
-                        guest_port: http_port,
-                        is_tls: true,
-                    },
-                );
-                active_ports.push(443);
+                let key = (host_ip, 443);
+                if desired_listeners.len() < MAX_TOTAL_ROUTE_LISTENERS
+                    || desired_listeners.contains_key(&key)
+                {
+                    desired_listeners.insert(
+                        key,
+                        ListenerTarget {
+                            guest_ip: route.target_ip,
+                            guest_port: http_port,
+                            is_tls: true,
+                        },
+                    );
+                    active_ports.push(443);
+                }
             }
             next_snapshot.push(ActiveRouteInfo {
                 id: route.id.clone(),
@@ -811,6 +829,9 @@ impl RouteSink for RouteManager {
         }
         for &ip in &desired_aliases {
             if !st.active_aliases.contains(&ip) {
+                if st.active_aliases.len() >= MAX_ROUTE_LOOPBACK_ALIASES {
+                    break;
+                }
                 match self.loopback.add_alias(ip) {
                     Ok(()) => {
                         st.active_aliases.insert(ip);
@@ -826,6 +847,9 @@ impl RouteSink for RouteManager {
         for ((host_ip, port), target) in desired_listeners {
             if !st.active_aliases.contains(&host_ip) {
                 continue;
+            }
+            if st.listeners.len() >= MAX_TOTAL_ROUTE_LISTENERS {
+                break;
             }
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 st.listeners.entry((host_ip, port))
@@ -1094,6 +1118,51 @@ mod tests {
             assert!(reads > 0);
         }
 
+        let _ = fs::remove_file(&hosts_path);
+    }
+
+    #[test]
+    fn test_route_manager_caps_total_listeners_and_aliases() {
+        let hosts_path = std::env::temp_dir().join(format!(
+            "rsl-router-cap-hosts-{}",
+            std::process::id()
+        ));
+        fs::write(&hosts_path, "127.0.0.1 localhost\n").unwrap();
+
+        let mgr = RouteManager::new(
+            TunnelEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 1))),
+            hosts_path.clone(),
+            Box::new(NoopLoopbackBackend),
+        );
+
+        let routes: Vec<RouteEntry> = (0..128usize)
+            .map(|i| RouteEntry {
+                id: format!("ctr{i:03}abcdef"),
+                names: vec![format!("svc-{i}")],
+                target_ip: [172, 17, (i / 250) as u8, (i % 250 + 2) as u8],
+                ports: (0..64u16).map(|p| 30_000 + p).collect(),
+            })
+            .collect();
+
+        mgr.update_routes("ubuntu", &routes);
+
+        {
+            let st = mgr.state.lock().unwrap();
+            assert!(
+                st.listeners.len() <= MAX_TOTAL_ROUTE_LISTENERS,
+                "listeners exceeded cap: {} > {}",
+                st.listeners.len(),
+                MAX_TOTAL_ROUTE_LISTENERS
+            );
+            assert!(
+                st.active_aliases.len() <= MAX_ROUTE_LOOPBACK_ALIASES,
+                "aliases exceeded cap: {} > {}",
+                st.active_aliases.len(),
+                MAX_ROUTE_LOOPBACK_ALIASES
+            );
+        }
+
+        mgr.clear_routes();
         let _ = fs::remove_file(&hosts_path);
     }
 }

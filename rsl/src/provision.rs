@@ -421,32 +421,34 @@ fn curl_fetch_text(url: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-/// Resolve the latest official `(download_url, cache_filename, optional_sha256)` for `distro`,
-/// falling back cleanly to the pinned latest known release if the index query fails.
-fn resolve_distro_download(distro: &Distro) -> (String, String, Option<String>) {
+/// Resolve the latest official `(download_url, cache_filename, expected_sha256)` for `distro`.
+///
+/// Fails closed if an authoritative SHA-256 digest cannot be retrieved so remote rootfs
+/// downloads are never accepted unverified.
+fn resolve_distro_download(distro: &Distro) -> anyhow::Result<(String, String, String)> {
     match distro {
         Distro::Alpine => {
             if let Some(yaml) = curl_fetch_text(ALPINE_LATEST_YAML_URL)
-                && let Some((fname, sha256)) = parse_alpine_latest_yaml_with_sha256(&yaml)
+                && let Some((fname, Some(sha256))) = parse_alpine_latest_yaml_with_sha256(&yaml)
             {
-                return (format!("{ALPINE_LATEST_BASE_URL}{fname}"), fname, sha256);
+                return Ok((format!("{ALPINE_LATEST_BASE_URL}{fname}"), fname, sha256));
             }
         }
         Distro::UbuntuSeries(series) => {
             let rel_url = format!("{UBUNTU_RELEASES_INDEX_URL}{series}/release/");
             if let Some(html) = curl_fetch_text(&rel_url)
                 && let Some(fname) = parse_latest_ubuntu_tarball(&html)
+                && let Some(sha) = curl_fetch_text(&format!("{rel_url}SHA256SUMS"))
+                    .and_then(|s| parse_sha256sums_for_file(&s, &fname))
             {
-                let sha = curl_fetch_text(&format!("{rel_url}SHA256SUMS"))
-                    .and_then(|s| parse_sha256sums_for_file(&s, &fname));
-                return (format!("{rel_url}{fname}"), fname, sha);
+                return Ok((format!("{rel_url}{fname}"), fname, sha));
             }
         }
         Distro::Debian => {
-            return (
-                DISTRO_DEBIAN_FALLBACK_URL.to_string(),
-                "debian-bookworm-slim-amd64.tar.xz".to_string(),
-                None,
+            bail!(
+                "refusing unverified remote rootfs download for '{}' ({DISTRO_DEBIAN_FALLBACK_URL}): \
+                 no authoritative SHA-256 digest available (pass --rootfs-tar to use a local tarball)",
+                distro.as_str()
             );
         }
         Distro::UbuntuLts | Distro::UbuntuLatest => {
@@ -459,24 +461,21 @@ fn resolve_distro_download(distro: &Distro) -> (String, String, Option<String>) 
                     let rel_url = format!("{UBUNTU_RELEASES_INDEX_URL}{series}/release/");
                     if let Some(html) = curl_fetch_text(&rel_url)
                         && let Some(fname) = parse_latest_ubuntu_tarball(&html)
+                        && let Some(sha) = curl_fetch_text(&format!("{rel_url}SHA256SUMS"))
+                            .and_then(|s| parse_sha256sums_for_file(&s, &fname))
                     {
-                        let sha = curl_fetch_text(&format!("{rel_url}SHA256SUMS"))
-                            .and_then(|s| parse_sha256sums_for_file(&s, &fname));
-                        return (format!("{rel_url}{fname}"), fname, sha);
+                        return Ok((format!("{rel_url}{fname}"), fname, sha));
                     }
                 }
             }
         }
     }
 
-    let url = distro.fallback_url();
-    let fname = url
-        .rsplit('/')
-        .next()
-        .filter(|s| is_safe_tarball_filename(s))
-        .unwrap_or("rootfs.tar.gz")
-        .to_string();
-    (url, fname, None)
+    bail!(
+        "failed to resolve verified SHA-256 digest for '{}' remote rootfs download \
+         (pass --rootfs-tar to use a local tarball)",
+        distro.as_str()
+    )
 }
 
 /// Configuration for automatic first-boot QCOW2 disk provisioning.
@@ -585,61 +584,56 @@ fn staged_tarball_name(src: &Path) -> &'static str {
     }
 }
 
-/// Download a distro rootfs tarball into `cache_dir` atomically via `curl` if not already cached.
-fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf> {
-    if let Some(local) = cfg.rootfs_tar.as_ref() {
-        if !local.is_file() {
-            bail!("--rootfs-tar '{}' does not exist", local.display());
-        }
-        return Ok(local.clone());
-    }
-
-    fs::create_dir_all(&cfg.cache_dir).with_context(|| {
-        format!(
-            "failed to create rootfs cache dir '{}'",
-            cfg.cache_dir.display()
-        )
-    })?;
-    let (url, cache_filename, expected_sha256) = resolve_distro_download(&cfg.distro);
-    if !is_safe_tarball_filename(&cache_filename) {
+/// Download a remote rootfs tarball into `cache_dir` atomically via `curl`, failing closed
+/// if `expected_sha256` is absent or does not match the downloaded bytes.
+fn download_remote_tarball_verified(
+    cache_dir: &Path,
+    distro_name: &str,
+    url: &str,
+    cache_filename: &str,
+    expected_sha256: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    let Some(expected) = expected_sha256.filter(|s| !s.trim().is_empty()) else {
+        bail!(
+            "refusing remote rootfs download from '{url}' without expected SHA-256 digest \
+             (pass --rootfs-tar to use a local tarball)"
+        );
+    };
+    if !is_safe_tarball_filename(cache_filename) {
         bail!("unsafe rootfs tarball filename '{cache_filename}'");
     }
-    let cached = cfg.cache_dir.join(&cache_filename);
+    fs::create_dir_all(cache_dir).with_context(|| {
+        format!(
+            "failed to create rootfs cache dir '{}'",
+            cache_dir.display()
+        )
+    })?;
+
+    let cached = cache_dir.join(cache_filename);
     if cached.is_file() && fs::metadata(&cached).is_ok_and(|m| m.len() > 0) {
-        let cache_valid = match expected_sha256.as_deref() {
-            Some(expected) => match verify_file_sha256(&cached, expected) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!(
-                        "rsl-provision: cached rootfs '{}' failed checksum ({e}); removing and re-downloading",
-                        cached.display()
-                    );
-                    let _ = fs::remove_file(&cached);
-                    false
-                }
-            },
-            None => true,
-        };
-        if cache_valid {
-            eprintln!(
-                "rsl-provision: using cached {} rootfs '{}'",
-                cfg.distro.as_str(),
-                cached.display()
-            );
-            return Ok(cached);
+        match verify_file_sha256(&cached, expected) {
+            Ok(()) => {
+                eprintln!(
+                    "rsl-provision: using cached {distro_name} rootfs '{}'",
+                    cached.display()
+                );
+                return Ok(cached);
+            }
+            Err(e) => {
+                eprintln!(
+                    "rsl-provision: cached rootfs '{}' failed checksum ({e}); removing and re-downloading",
+                    cached.display()
+                );
+                let _ = fs::remove_file(&cached);
+            }
         }
     }
 
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = cfg
-        .cache_dir
-        .join(format!(".dl-{}-{seq}.tar.gz.part", std::process::id()));
+    let tmp = cache_dir.join(format!(".dl-{}-{seq}.tar.gz.part", std::process::id()));
     let mut guard = TempPathGuard::file(tmp.clone());
 
-    eprintln!(
-        "rsl-provision: downloading {} rootfs from {url}...",
-        cfg.distro.as_str()
-    );
+    eprintln!("rsl-provision: downloading {distro_name} rootfs from {url}...");
     let status = Command::new("curl")
         .args([
             "-fSL",
@@ -652,7 +646,7 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
             "-o",
         ])
         .arg(&tmp)
-        .arg(&url)
+        .arg(url)
         .stdin(Stdio::null())
         .status()
         .context("failed to execute `curl` to download Linux rootfs (pass --rootfs-tar to use a local tarball)")?;
@@ -662,9 +656,7 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
     if fs::metadata(&tmp).map_or(0, |m| m.len()) == 0 {
         bail!("downloaded tarball from '{url}' is empty");
     }
-    if let Some(ref expected) = expected_sha256 {
-        verify_file_sha256(&tmp, expected)?;
-    }
+    verify_file_sha256(&tmp, expected)?;
 
     fs::rename(&tmp, &cached).with_context(|| {
         format!(
@@ -674,6 +666,25 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
     })?;
     guard.disarm();
     Ok(cached)
+}
+
+/// Download a distro rootfs tarball into `cache_dir` atomically via `curl` if not already cached.
+fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf> {
+    if let Some(local) = cfg.rootfs_tar.as_ref() {
+        if !local.is_file() {
+            bail!("--rootfs-tar '{}' does not exist", local.display());
+        }
+        return Ok(local.clone());
+    }
+
+    let (url, cache_filename, expected_sha256) = resolve_distro_download(&cfg.distro)?;
+    download_remote_tarball_verified(
+        &cfg.cache_dir,
+        &cfg.distro.as_str(),
+        &url,
+        &cache_filename,
+        Some(&expected_sha256),
+    )
 }
 
 /// Convert a raw `.ext4` image into a thin-provisioned QCOW2 v3 image of at least
@@ -1174,5 +1185,28 @@ exit 0
         // Reject unsafe traversal/shell chars in YAML file field.
         let evil_yaml = "- flavor: alpine-minirootfs\n  file: alpine-minirootfs-3.25;id.tar.gz\n";
         assert_eq!(parse_alpine_latest_yaml_with_sha256(evil_yaml), None);
+    }
+
+    #[test]
+    fn test_remote_download_fails_closed_without_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = download_remote_tarball_verified(
+            dir.path(),
+            "debian",
+            "https://example.invalid/rootfs.tar.xz",
+            "rootfs.tar.xz",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "expected SHA-256 refusal error, got: {err}"
+        );
+
+        let err2 = resolve_distro_download(&Distro::Debian).unwrap_err();
+        assert!(
+            err2.to_string().contains("SHA-256"),
+            "expected Debian remote download to fail closed without SHA-256, got: {err2}"
+        );
     }
 }

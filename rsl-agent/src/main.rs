@@ -649,9 +649,15 @@ fn main() -> std::io::Result<()> {
             // Remove stale X0 lock/socket left on the persistent root disk from a previous boot.
             let _ = std::fs::remove_file("/tmp/.X0-lock");
             let _ = std::fs::remove_file("/tmp/.X11-unix/X0");
+            let xauth_path = xdg_runtime_dir.join("Xauthority");
+            let xauth_owner = default_user.as_ref().map(|u| (u.uid, u.gid));
+            let xauth_cookie = generate_xauthority_file(&xauth_path, "0", xauth_owner).ok();
             let wm_pair = std::os::unix::net::UnixStream::pair().ok();
             let mut xw_cmd = Command::new("/usr/bin/Xwayland");
             xw_cmd.args([":0", "-rootless", "-noreset", "-nolisten", "tcp"]);
+            if xauth_cookie.is_some() {
+                xw_cmd.arg("-auth").arg(&xauth_path);
+            }
             let wm_child_fd = wm_pair.as_ref().map(|(_, child_s)| {
                 use std::os::fd::AsRawFd;
                 let fd = child_s.as_raw_fd();
@@ -689,7 +695,7 @@ fn main() -> std::io::Result<()> {
             if child.is_some()
                 && let Some((parent_s, _child_s)) = wm_pair
             {
-                spawn_xwayland_composite_redirector(parent_s);
+                spawn_xwayland_composite_redirector(parent_s, xauth_cookie);
             }
             child
         } else {
@@ -921,11 +927,68 @@ fn maybe_start_systemd() -> Option<Child> {
     Some(child)
 }
 
+/// Encode a single Xauthority `MIT-MAGIC-COOKIE-1` entry using `FamilyWild` (`0xFFFF`)
+/// so Xwayland and X11 clients accept it regardless of guest hostname changes.
+#[cfg(target_os = "linux")]
+fn encode_xauthority_entry(display_num: &str, cookie: &[u8; 16]) -> Vec<u8> {
+    const FAMILY_WILD: u16 = 0xFFFF;
+    const AUTH_NAME: &[u8] = b"MIT-MAGIC-COOKIE-1";
+    let num = display_num.as_bytes();
+    let mut out = Vec::with_capacity(10 + num.len() + AUTH_NAME.len() + cookie.len());
+    out.extend_from_slice(&FAMILY_WILD.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // empty address for FamilyWild
+    out.extend_from_slice(&(num.len() as u16).to_be_bytes());
+    out.extend_from_slice(num);
+    out.extend_from_slice(&(AUTH_NAME.len() as u16).to_be_bytes());
+    out.extend_from_slice(AUTH_NAME);
+    out.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+    out.extend_from_slice(cookie);
+    out
+}
+
+/// Generate a `0600` Xauthority file with a 128-bit random `MIT-MAGIC-COOKIE-1` token.
+#[cfg(target_os = "linux")]
+fn generate_xauthority_file(
+    path: &Path,
+    display_num: &str,
+    owner: Option<(u32, u32)>,
+) -> std::io::Result<[u8; 16]> {
+    use std::ffi::CString;
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut cookie = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut cookie)?;
+    let entry = encode_xauthority_entry(display_num, &cookie);
+
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&entry)?;
+    file.sync_all()?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    if let Some((uid, gid)) = owner
+        && let Ok(c_path) = CString::new(path.as_os_str().as_bytes())
+    {
+        unsafe {
+            let _ = libc::chown(c_path.as_ptr(), uid, gid);
+        }
+    }
+    Ok(cookie)
+}
+
 /// Minimal X11 Composite client that sends `CompositeRedirectSubwindows(root, Manual)` on
 /// `/tmp/.X11-unix/X0` and holds the connection open so `Xwayland -rootless` emits a separate
 /// `wl_surface` (with `zwp_linux_dmabuf_v1` VirGL buffers) for every X11 top-level window.
 #[cfg(target_os = "linux")]
-fn spawn_xwayland_composite_redirector(mut stream: std::os::unix::net::UnixStream) {
+fn spawn_xwayland_composite_redirector(
+    mut stream: std::os::unix::net::UnixStream,
+    xauth_cookie: Option<[u8; 16]>,
+) {
     std::thread::spawn(move || {
         use std::io::{Read, Write};
         use std::time::Duration;
@@ -933,8 +996,20 @@ fn spawn_xwayland_composite_redirector(mut stream: std::os::unix::net::UnixStrea
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        // X11 setup request (LSB-first 'l', protocol 11.0, no auth)
-        let setup = [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        // X11 setup request (LSB-first 'l', protocol 11.0, optional MIT-MAGIC-COOKIE-1 auth)
+        let mut setup = Vec::with_capacity(48);
+        if let Some(cookie) = xauth_cookie {
+            const AUTH_NAME: &[u8] = b"MIT-MAGIC-COOKIE-1";
+            setup.extend_from_slice(&[b'l', 0, 11, 0, 0, 0]);
+            setup.extend_from_slice(&(AUTH_NAME.len() as u16).to_le_bytes());
+            setup.extend_from_slice(&(cookie.len() as u16).to_le_bytes());
+            setup.extend_from_slice(&[0, 0]);
+            setup.extend_from_slice(AUTH_NAME);
+            setup.extend_from_slice(&[0, 0]); // pad 18 -> 20 bytes
+            setup.extend_from_slice(&cookie);
+        } else {
+            setup.extend_from_slice(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
         if stream.write_all(&setup).is_err() {
             return;
         }
@@ -1046,6 +1121,35 @@ mod tests {
         assert!(sync_agent_binary(&host, &guest).unwrap());
         assert_eq!(fs::read(&guest).unwrap(), elf);
         assert!(!sync_agent_binary(&host, &guest).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_generate_xauthority_file_mode_and_format() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rsl-xauth-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let xauth = dir.join("Xauthority");
+
+        let cookie = super::generate_xauthority_file(&xauth, "0", None).unwrap();
+        let meta = fs::metadata(&xauth).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let bytes = fs::read(&xauth).unwrap();
+        // FamilyWild (0xFFFF) + addr_len(0) + num_len(1) + "0" + name_len(18) + "MIT-MAGIC-COOKIE-1" + data_len(16) + cookie
+        assert_eq!(&bytes[0..2], &0xFFFFu16.to_be_bytes());
+        assert_eq!(&bytes[2..4], &0u16.to_be_bytes());
+        assert_eq!(&bytes[4..6], &1u16.to_be_bytes());
+        assert_eq!(&bytes[6..7], b"0");
+        assert_eq!(&bytes[7..9], &18u16.to_be_bytes());
+        assert_eq!(&bytes[9..27], b"MIT-MAGIC-COOKIE-1");
+        assert_eq!(&bytes[27..29], &16u16.to_be_bytes());
+        assert_eq!(&bytes[29..45], &cookie);
+        assert_eq!(bytes.len(), 45);
 
         let _ = fs::remove_dir_all(&dir);
     }

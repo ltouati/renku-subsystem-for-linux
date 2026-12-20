@@ -1332,34 +1332,38 @@ fn cmd_compact_disk(sock: &Path, distro_arg: Option<&str>) -> ExitCode {
     }
 }
 
-fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> ExitCode {
+fn build_install_app_script(app: &str) -> Option<(bool, String)> {
     let apt = "apt-get -o DPkg::Lock::Timeout=60";
-    let (needs_gui, script): (bool, String) = match app {
-        "chrome" => (
+    match app {
+        "chrome" => Some((
             true,
             format!(
                 "set -e; export DEBIAN_FRONTEND=noninteractive; \
+                 tmpdir=$(mktemp -d /root/.rsl-install.XXXXXX); chmod 0700 \"$tmpdir\"; \
+                 trap 'rm -rf \"$tmpdir\"' EXIT; \
                  echo 'Updating package lists...'; {apt} update; \
                  echo 'Installing prerequisites...'; {apt} install -y curl gnupg ca-certificates; \
                  echo 'Downloading Google Chrome...'; \
-                 curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb; \
+                 curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o \"$tmpdir/chrome.deb\"; \
                  echo 'Installing Google Chrome package...'; \
-                 {apt} install -y /tmp/chrome.deb; rm -f /tmp/chrome.deb"
+                 {apt} install -y \"$tmpdir/chrome.deb\""
             ),
-        ),
-        "vscode" => (
+        )),
+        "vscode" => Some((
             true,
             format!(
                 "set -e; export DEBIAN_FRONTEND=noninteractive; \
+                 tmpdir=$(mktemp -d /root/.rsl-install.XXXXXX); chmod 0700 \"$tmpdir\"; \
+                 trap 'rm -rf \"$tmpdir\"' EXIT; \
                  echo 'Updating package lists...'; {apt} update; \
                  echo 'Installing prerequisites...'; {apt} install -y curl gpg ca-certificates; \
                  echo 'Downloading Visual Studio Code...'; \
-                 curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64' -o /tmp/vscode.deb; \
+                 curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64' -o \"$tmpdir/vscode.deb\"; \
                  echo 'Installing Visual Studio Code package...'; \
-                 {apt} install -y /tmp/vscode.deb; rm -f /tmp/vscode.deb"
+                 {apt} install -y \"$tmpdir/vscode.deb\""
             ),
-        ),
-        "firefox" => (
+        )),
+        "firefox" => Some((
             true,
             format!(
                 "set -e; export DEBIAN_FRONTEND=noninteractive; \
@@ -1379,8 +1383,8 @@ fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> Ex
                    {apt} install -y firefox-esr || {apt} install -y firefox; \
                  fi"
             ),
-        ),
-        "dev-tools" => (
+        )),
+        "dev-tools" => Some((
             false,
             format!(
                 "set -e; export DEBIAN_FRONTEND=noninteractive; \
@@ -1388,13 +1392,17 @@ fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> Ex
                  echo 'Installing dev-tools packages...'; \
                  {apt} install -y build-essential git curl wget ripgrep fd-find jq tmux htop python3 python3-pip"
             ),
-        ),
-        other => {
-            eprintln!(
-                "rsl --install-app: unknown preset '{other}' (expected: chrome, vscode, firefox, or dev-tools)"
-            );
-            return ExitCode::from(2);
-        }
+        )),
+        _ => None,
+    }
+}
+
+fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> ExitCode {
+    let Some((needs_gui, script)) = build_install_app_script(app) else {
+        eprintln!(
+            "rsl --install-app: unknown preset '{app}' (expected: chrome, vscode, firefox, or dev-tools)"
+        );
+        return ExitCode::from(2);
     };
 
     append_provision_log(&format!("=== rsl --install-app {app} ==="));
@@ -1597,5 +1605,36 @@ fn cmd_delete_snapshot(distro_arg: Option<&str>, snap_name: &str) -> ExitCode {
             append_provision_log(&msg);
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_install_app_scripts_use_private_mktemp_dir_with_trap() {
+        for app in ["chrome", "vscode"] {
+            let (needs_gui, script) =
+                build_install_app_script(app).expect("preset should exist");
+            assert!(needs_gui);
+            assert!(
+                !script.contains("/tmp/chrome.deb") && !script.contains("/tmp/vscode.deb"),
+                "{app} script must not use predictable /tmp/*.deb paths: {script}"
+            );
+            assert!(
+                script.contains("mktemp -d /root/.rsl-install.XXXXXX"),
+                "{app} script must create private mktemp dir under /root: {script}"
+            );
+            assert!(
+                script.contains("chmod 0700"),
+                "{app} script must enforce 0700 permissions: {script}"
+            );
+            assert!(
+                script.contains("trap 'rm -rf \"$tmpdir\"' EXIT"),
+                "{app} script must register EXIT cleanup trap: {script}"
+            );
+        }
+        assert!(build_install_app_script("unknown-app").is_none());
     }
 }

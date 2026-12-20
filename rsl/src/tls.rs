@@ -3,11 +3,11 @@
 //! RenkuOS trust store installation, and pure-Rust `rustls` TLS termination for
 //! Auto-HTTPS (`https://*.rsl.local`).
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -49,11 +49,33 @@ impl TlsCertPaths {
 
     #[must_use]
     pub fn all_exist(&self) -> bool {
-        self.ca_cert.is_file()
-            && self.ca_key.is_file()
-            && self.leaf_cert.is_file()
-            && self.leaf_key.is_file()
+        self.ca_cert.is_file() && self.leaf_cert.is_file() && self.leaf_key.is_file()
     }
+}
+
+fn precreate_private_file(path: &Path) -> Result<()> {
+    let _ = fs::remove_file(path);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to pre-create private key '{}'", path.display()))?;
+    chmod_0600(path);
+    Ok(())
+}
+
+fn ca_has_name_constraints(ca_cert: &Path) -> bool {
+    let ca_s = ca_cert.to_string_lossy().into_owned();
+    let Ok(text) = run_openssl(&["x509", "-in", &ca_s, "-noout", "-text"]) else {
+        return false;
+    };
+    text.contains("Name Constraints") && text.contains(".rsl.local") && text.contains("rsl.local")
+}
+
+fn cert_is_unexpired(cert: &Path) -> bool {
+    let cert_s = cert.to_string_lossy().into_owned();
+    run_openssl(&["x509", "-checkend", "0", "-noout", "-in", &cert_s]).is_ok()
 }
 
 fn run_openssl(args: &[&str]) -> Result<String> {
@@ -76,9 +98,19 @@ fn chmod_0600(path: &Path) {
 }
 
 /// Ensure a local Root CA and wildcard `*.rsl.local` certificate exist under `<config_dir>/certs/`.
+///
+/// The Root CA carries critical X.509 `nameConstraints` restricting issuance to
+/// `rsl.local` and `.rsl.local`, and `rsl-ca.key` is deleted immediately after
+/// signing `rsl-wildcard.crt` so no Root CA private key sits on disk.
 pub fn ensure_local_tls_certs(config_dir: &Path) -> Result<TlsCertPaths> {
     let paths = TlsCertPaths::in_config_dir(config_dir);
-    if paths.all_exist() {
+    if paths.all_exist()
+        && ca_has_name_constraints(&paths.ca_cert)
+        && cert_is_unexpired(&paths.ca_cert)
+        && cert_is_unexpired(&paths.leaf_cert)
+    {
+        // Clean up any legacy CA private key left on disk from an older version.
+        let _ = fs::remove_file(&paths.ca_key);
         return Ok(paths);
     }
 
@@ -86,8 +118,13 @@ pub fn ensure_local_tls_certs(config_dir: &Path) -> Result<TlsCertPaths> {
         .ca_cert
         .parent()
         .ok_or_else(|| anyhow::anyhow!("invalid cert dir"))?;
-    fs::create_dir_all(cert_dir)
-        .with_context(|| format!("failed to create '{}'", cert_dir.display()))?;
+    if !cert_dir.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(cert_dir)
+            .with_context(|| format!("failed to create '{}'", cert_dir.display()))?;
+    }
     let _ = fs::set_permissions(cert_dir, fs::Permissions::from_mode(0o700));
 
     let pid = std::process::id();
@@ -108,6 +145,7 @@ O = RenkuOS
 basicConstraints = critical,CA:TRUE,pathlen:0
 keyUsage = critical,keyCertSign,cRLSign
 subjectKeyIdentifier = hash
+nameConstraints = critical,permitted;DNS:.rsl.local,permitted;DNS:rsl.local
 ";
     let leaf_cfg = "\
 [req]
@@ -121,51 +159,50 @@ O = RenkuOS
 basicConstraints = CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:rsl.local,DNS:*.rsl.local,DNS:*.*.rsl.local
+subjectAltName = DNS:rsl.local,DNS:*.rsl.local
 ";
 
     let res = (|| -> Result<()> {
         fs::write(&ca_ext, ca_cfg)?;
         fs::write(&leaf_ext, leaf_cfg)?;
 
-        // 1. Generate Root CA key + self-signed certificate (ECDSA P-256, 10 years).
-        if !paths.ca_cert.is_file() || !paths.ca_key.is_file() {
-            let ca_key_s = paths.ca_key.to_string_lossy().into_owned();
-            let ca_cert_s = paths.ca_cert.to_string_lossy().into_owned();
-            let ca_ext_s = ca_ext.to_string_lossy().into_owned();
-            run_openssl(&[
-                "ecparam",
-                "-name",
-                "prime256v1",
-                "-genkey",
-                "-noout",
-                "-out",
-                &ca_key_s,
-            ])?;
-            chmod_0600(&paths.ca_key);
-            run_openssl(&[
-                "req",
-                "-x509",
-                "-new",
-                "-key",
-                &ca_key_s,
-                "-sha256",
-                "-days",
-                "3650",
-                "-config",
-                &ca_ext_s,
-                "-out",
-                &ca_cert_s,
-            ])?;
-        }
+        // 1. Always regenerate Root CA + leaf together when rotating or missing/expired,
+        //    since `rsl-ca.key` is never kept on disk after signing.
+        precreate_private_file(&paths.ca_key)?;
+        let ca_key_s = paths.ca_key.to_string_lossy().into_owned();
+        let ca_cert_s = paths.ca_cert.to_string_lossy().into_owned();
+        let ca_ext_s = ca_ext.to_string_lossy().into_owned();
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &ca_key_s,
+        ])?;
+        chmod_0600(&paths.ca_key);
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-new",
+            "-key",
+            &ca_key_s,
+            "-sha256",
+            "-days",
+            "3650",
+            "-config",
+            &ca_ext_s,
+            "-out",
+            &ca_cert_s,
+        ])?;
 
         // 2. Generate wildcard leaf key + CSR and sign with our Root CA (825 days).
+        precreate_private_file(&paths.leaf_key)?;
         let leaf_key_s = paths.leaf_key.to_string_lossy().into_owned();
         let leaf_csr_s = leaf_csr.to_string_lossy().into_owned();
         let leaf_cert_s = paths.leaf_cert.to_string_lossy().into_owned();
         let leaf_ext_s = leaf_ext.to_string_lossy().into_owned();
-        let ca_cert_s = paths.ca_cert.to_string_lossy().into_owned();
-        let ca_key_s = paths.ca_key.to_string_lossy().into_owned();
         let ca_srl_s = ca_srl.to_string_lossy().into_owned();
 
         run_openssl(&[
@@ -213,6 +250,9 @@ subjectAltName = DNS:rsl.local,DNS:*.rsl.local,DNS:*.*.rsl.local
         Ok(())
     })();
 
+    // Immediately destroy the Root CA private key and temporary signing files.
+    let _ = fs::remove_file(&paths.ca_key);
+    let _ = fs::remove_file(&ca_srl);
     let _ = fs::remove_file(&ca_ext);
     let _ = fs::remove_file(&leaf_ext);
     let _ = fs::remove_file(&leaf_csr);
@@ -583,6 +623,228 @@ mod tests {
 
         backend_thr.join().unwrap();
         tls_thr.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ca_has_name_constraints_and_deletes_ca_key() {
+        let dir = std::env::temp_dir().join(format!("rsl-tls-nc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let paths = ensure_local_tls_certs(&dir).unwrap();
+        assert!(paths.all_exist());
+        assert!(
+            !paths.ca_key.exists(),
+            "rsl-ca.key must be deleted immediately after signing"
+        );
+        assert!(
+            ca_has_name_constraints(&paths.ca_cert),
+            "rsl-ca.crt must include Name Constraints for .rsl.local / rsl.local"
+        );
+
+        let cert_dir = paths.ca_cert.parent().unwrap();
+        let dir_mode = fs::metadata(cert_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let key_mode = fs::metadata(&paths.leaf_key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600);
+
+        let ca_text = run_openssl(&[
+            "x509",
+            "-in",
+            &paths.ca_cert.to_string_lossy(),
+            "-noout",
+            "-text",
+        ])
+        .unwrap();
+        assert!(ca_text.contains("X509v3 Name Constraints: critical"));
+        assert!(ca_text.contains("DNS:.rsl.local"));
+        assert!(ca_text.contains("DNS:rsl.local"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ca_rotates_unconstrained_ca_and_rejects_example_com() {
+        let dir = std::env::temp_dir().join(format!("rsl-tls-rot-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cert_dir = dir.join("certs");
+        fs::create_dir_all(&cert_dir).unwrap();
+
+        // 1. Seed an unconstrained legacy CA without Name Constraints.
+        let legacy_ca_key = cert_dir.join("rsl-ca.key");
+        let legacy_ca_crt = cert_dir.join("rsl-ca.crt");
+        let legacy_leaf_key = cert_dir.join("rsl-wildcard.key");
+        let legacy_leaf_crt = cert_dir.join("rsl-wildcard.crt");
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &legacy_ca_key.to_string_lossy(),
+        ])
+        .unwrap();
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-new",
+            "-key",
+            &legacy_ca_key.to_string_lossy(),
+            "-subj",
+            "/CN=Legacy Unconstrained CA",
+            "-days",
+            "30",
+            "-out",
+            &legacy_ca_crt.to_string_lossy(),
+        ])
+        .unwrap();
+        fs::copy(&legacy_ca_key, &legacy_leaf_key).unwrap();
+        fs::copy(&legacy_ca_crt, &legacy_leaf_crt).unwrap();
+        assert!(!ca_has_name_constraints(&legacy_ca_crt));
+
+        // Calling ensure_local_tls_certs must rotate the legacy CA and delete rsl-ca.key.
+        let paths = ensure_local_tls_certs(&dir).unwrap();
+        assert!(ca_has_name_constraints(&paths.ca_cert));
+        assert!(!paths.ca_key.exists());
+
+        // 2. Verify that a CA generated with our Name Constraints rejects an `example.com` leaf
+        //    certificate while accepting `app.rsl.local`.
+        let test_ca_cfg = dir.join("test-ca.cnf");
+        let test_ca_key = dir.join("test-ca.key");
+        let test_ca_crt = dir.join("test-ca.crt");
+        fs::write(
+            &test_ca_cfg,
+            "\
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = Test Constrained CA
+[v3_ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+nameConstraints = critical,permitted;DNS:.rsl.local,permitted;DNS:rsl.local
+",
+        )
+        .unwrap();
+        run_openssl(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &test_ca_key.to_string_lossy(),
+        ])
+        .unwrap();
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-new",
+            "-key",
+            &test_ca_key.to_string_lossy(),
+            "-config",
+            &test_ca_cfg.to_string_lossy(),
+            "-days",
+            "30",
+            "-out",
+            &test_ca_crt.to_string_lossy(),
+        ])
+        .unwrap();
+
+        let sign_leaf = |domain: &str, stem: &str| -> PathBuf {
+            let lcfg = dir.join(format!("{stem}.cnf"));
+            let lkey = dir.join(format!("{stem}.key"));
+            let lcsr = dir.join(format!("{stem}.csr"));
+            let lcrt = dir.join(format!("{stem}.crt"));
+            fs::write(
+                &lcfg,
+                format!(
+                    "\
+[req]
+distinguished_name = dn
+req_extensions = v3_req
+prompt = no
+[dn]
+CN = {domain}
+[v3_req]
+basicConstraints = CA:FALSE
+subjectAltName = DNS:{domain}
+"
+                ),
+            )
+            .unwrap();
+            run_openssl(&[
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+                &lkey.to_string_lossy(),
+            ])
+            .unwrap();
+            run_openssl(&[
+                "req",
+                "-new",
+                "-key",
+                &lkey.to_string_lossy(),
+                "-config",
+                &lcfg.to_string_lossy(),
+                "-out",
+                &lcsr.to_string_lossy(),
+            ])
+            .unwrap();
+            run_openssl(&[
+                "x509",
+                "-req",
+                "-in",
+                &lcsr.to_string_lossy(),
+                "-CA",
+                &test_ca_crt.to_string_lossy(),
+                "-CAkey",
+                &test_ca_key.to_string_lossy(),
+                "-CAcreateserial",
+                "-days",
+                "30",
+                "-extfile",
+                &lcfg.to_string_lossy(),
+                "-extensions",
+                "v3_req",
+                "-out",
+                &lcrt.to_string_lossy(),
+            ])
+            .unwrap();
+            lcrt
+        };
+
+        let good_leaf = sign_leaf("app.rsl.local", "good");
+        let bad_leaf = sign_leaf("example.com", "bad");
+
+        assert!(
+            run_openssl(&[
+                "verify",
+                "-CAfile",
+                &test_ca_crt.to_string_lossy(),
+                &good_leaf.to_string_lossy(),
+            ])
+            .is_ok(),
+            "app.rsl.local should be accepted by constrained CA"
+        );
+        assert!(
+            run_openssl(&[
+                "verify",
+                "-CAfile",
+                &test_ca_crt.to_string_lossy(),
+                &bad_leaf.to_string_lossy(),
+            ])
+            .is_err(),
+            "example.com must be rejected by CA Name Constraints"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

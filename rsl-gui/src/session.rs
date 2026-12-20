@@ -15,6 +15,12 @@ use std::time::Duration;
 
 const MAX_OPEN_WINDOWS: usize = 64;
 const MAX_SHM_COPY_BYTES: usize = 32 * 1024 * 1024;
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+
+#[must_use]
+fn has_valid_png_signature(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
+}
 
 use rsl_proto::gui::{
     GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_CLIPBOARD_LEN, MAX_GUI_KEYMAP_LEN,
@@ -385,7 +391,7 @@ impl GuiSession {
                         .open_windows
                         .lock()
                         .is_ok_and(|ow| ow.contains(&window_id));
-                    if known {
+                    if known && has_valid_png_signature(&png_bytes) {
                         self.backend.set_window_icon(window_id, &png_bytes);
                     }
                 }
@@ -991,5 +997,15 @@ mod tests {
         drop(client);
         session.stop();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_window_icon_rejects_non_png_signatures() {
+        assert!(!has_valid_png_signature(b""));
+        assert!(!has_valid_png_signature(b"\x89PNG"));
+        assert!(!has_valid_png_signature(b"BM\x36\x00\x00\x00\x00\x00\x00\x00")); // BMP
+        assert!(!has_valid_png_signature(b"GIF89a\x01\x00\x01\x00")); // GIF
+        assert!(!has_valid_png_signature(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")); // SVG
+        assert!(has_valid_png_signature(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
     }
 }

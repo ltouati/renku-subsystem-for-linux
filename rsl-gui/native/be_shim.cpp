@@ -226,7 +226,13 @@ uint64_t HashIconData(int32_t w, int32_t h, const std::vector<uint8_t>& bgra) {
 }
 
 bool DecodePngToIcon(const uint8_t* png_bytes, size_t png_len, WindowIconData* out) {
+    static constexpr uint8_t kPngSignature[8] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+    };
     if (png_bytes == nullptr || out == nullptr || png_len < 8 || png_len > kMaxIconPngBytes) {
+        return false;
+    }
+    if (std::memcmp(png_bytes, kPngSignature, sizeof(kPngSignature)) != 0) {
         return false;
     }
     BMemoryIO mem(png_bytes, png_len);
