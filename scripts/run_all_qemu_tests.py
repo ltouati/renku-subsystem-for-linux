@@ -24,6 +24,7 @@ SUITES: list[tuple[str, str]] = [
     ("qcow2_provision", "test_qcow2_provision_qemu.py"),
     ("gui", "test_gui_qemu.py"),
     ("media_gpu", "test_media_gpu_qemu.py"),
+    ("video_codec", "test_video_codec_qemu.py"),
     ("webcam", "test_webcam_qemu.py"),
     ("rsl_features", "test_rsl_features_qemu.py"),
 ]
