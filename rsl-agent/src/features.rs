@@ -170,6 +170,7 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
             PkgManager::Apt => pkgs.extend_from_slice(&[
                 "pipewire",
                 "pipewire-bin",
+                "wireplumber",
                 "gstreamer1.0-tools",
                 "gstreamer1.0-plugins-base",
                 "gstreamer1.0-plugins-good",

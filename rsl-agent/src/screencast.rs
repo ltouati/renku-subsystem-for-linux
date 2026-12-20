@@ -113,7 +113,7 @@ class ScreenStreamProducer:
             f"appsrc name=src is-live=true format=time do-timestamp=true "
             f"caps=video/x-raw,format=YUY2,width={w},height={h},framerate={self.fps}/1 ! "
             f"videoconvert ! video/x-raw,format=BGRx ! "
-            f"pipewiresink name=sink client-name=rsl-screen"
+            f"pipewiresink name=sink mode=provide client-name=rsl-screen"
         )
         self.pipeline = Gst.parse_launch(desc)
         self.appsrc = self.pipeline.get_by_name("src")
@@ -401,6 +401,21 @@ impl ScreencastPortalService {
                     while !pw_sock.exists() && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(25));
                     }
+                }
+            }
+
+            if pw_sock.exists() && Path::new("/usr/bin/wireplumber").exists() {
+                let mut cmd = Command::new("/usr/bin/wireplumber");
+                cmd.env("XDG_RUNTIME_DIR", runtime_dir)
+                    .env("DBUS_SESSION_BUS_ADDRESS", &dbus_addr)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if uid != 0 {
+                    cmd.uid(uid).gid(gid);
+                }
+                if let Ok(child) = cmd.spawn() {
+                    children.push(child);
                 }
             }
 
