@@ -22,7 +22,8 @@ use rsl_proto::video_codec::{
 
 const MAX_CODEC_CLIENTS: usize = 8;
 const VENUS_CTRL_DEFAULT_SOCKET: &CStr = c"/var/run/venus/renku-venus.sock";
-const VENUS_CAPSET_ID_DEFAULT: u32 = 1;
+/// Matches `VENUS_CAPSET_ID_VENUS` in `venus_protocol.h` (`VIRGL_RENDERER_CAPSET_VENUS = 4`).
+const VENUS_CAPSET_ID_VENUS: u32 = 4;
 const VENUS_BLOB_MEM_HOST3D: u32 = 2;
 const VENUS_BLOB_FLAG_MAPPABLE: u32 = 1 << 0;
 
@@ -390,7 +391,7 @@ impl VenusVideoCodecBackend {
         let rc = unsafe {
             (api.ctx_create)(
                 client,
-                VENUS_CAPSET_ID_DEFAULT,
+                VENUS_CAPSET_ID_VENUS,
                 c"rsl-video-codec".as_ptr(),
                 &mut ctx_id,
             )
