@@ -237,6 +237,7 @@ def boot_haiku_qemu(
     memory: str = "2048",
     timeout: int = 150,
     serial_log: Path | None = None,
+    cpu_model: str = "host,+svm",
 ) -> tuple[int | None, float, bool]:
     """Boot Haiku in QEMU with KVM + nested AMD SVM.
 
@@ -247,7 +248,7 @@ def boot_haiku_qemu(
         "qemu-system-x86_64",
         "-enable-kvm",
         "-cpu",
-        "host,+svm",
+        cpu_model,
         "-smp",
         str(cpus),
         "-m",

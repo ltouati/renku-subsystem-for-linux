@@ -14,6 +14,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 
 SUITES: list[tuple[str, str]] = [
     ("smp", "test_smp_qemu.py"),
+    ("avx", "test_avx_qemu.py"),
     ("9p", "test_9p_qemu.py"),
     ("net", "test_net_qemu.py"),
     ("cloud_init", "test_cloud_init_qemu.py"),
