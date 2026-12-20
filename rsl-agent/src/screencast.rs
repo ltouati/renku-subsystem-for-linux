@@ -29,6 +29,7 @@ import threading
 import time
 
 import dbus
+import dbus.lowlevel
 import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
@@ -111,6 +112,7 @@ class ScreenStreamProducer:
 
         desc = (
             f"appsrc name=src is-live=true format=time do-timestamp=true "
+            f"max-buffers=2 leaky-type=downstream "
             f"caps=video/x-raw,format=YUY2,width={w},height={h},framerate={self.fps}/1 ! "
             f"videoconvert ! video/x-raw,format=BGRx ! "
             f"pipewiresink name=sink mode=provide client-name=rsl-screen"
@@ -190,20 +192,39 @@ class PortalRequest(dbus.service.Object):
 
 
 class PortalSession(dbus.service.Object):
-    def __init__(self, bus, path, on_close):
+    def __init__(self, bus, path, owner, lock, on_close):
         super().__init__(bus, path)
         self._path = path
+        self.owner = owner
+        self._lock = lock
         self._on_close = on_close
         self.producer = None
+        self._closed = False
 
-    @dbus.service.method(SESSION_IFACE, in_signature="", out_signature="")
-    def Close(self):
-        if self.producer is not None:
-            self.producer.stop()
+    def close_internal(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            prod = self.producer
             self.producer = None
+        if prod is not None:
+            prod.stop()
         self._on_close(self._path)
-        self.Closed({})
-        self.remove_from_connection()
+        try:
+            self.Closed({})
+        except Exception:
+            pass
+        try:
+            self.remove_from_connection()
+        except Exception:
+            pass
+
+    @dbus.service.method(SESSION_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def Close(self, sender=None):
+        if self.owner and sender and sender != self.owner:
+            raise dbus.exceptions.DBusException("org.freedesktop.DBus.Error.AccessDenied")
+        self.close_internal()
 
     @dbus.service.signal(SESSION_IFACE, signature="a{sv}")
     def Closed(self, details):
@@ -216,6 +237,18 @@ class ScreenCastPortal(dbus.service.Object):
         self.bus = bus
         self.sessions = {}
         self.counter = 0
+        self._producer_lock = threading.Lock()
+        bus.add_signal_receiver(
+            self._on_name_owner_changed,
+            dbus_interface="org.freedesktop.DBus",
+            signal_name="NameOwnerChanged",
+        )
+
+    def _on_name_owner_changed(self, name, old_owner, new_owner):
+        if old_owner and not new_owner:
+            stale = [s for s in list(self.sessions.values()) if s.owner == old_owner]
+            for sess in stale:
+                sess.close_internal()
 
     def _make_request_path(self, sender, options):
         self.counter += 1
@@ -224,10 +257,20 @@ class ScreenCastPortal(dbus.service.Object):
         clean_sender = sender.lstrip(":").replace(".", "_")
         return f"/org/freedesktop/portal/desktop/request/{clean_sender}/{token}"
 
-    def _emit_response(self, req_obj, code, results):
+    def _emit_response(self, req_obj, sender, code, results):
         def _send():
             try:
-                req_obj.Response(dbus.UInt32(code), dbus.Dictionary(results, signature="sv"))
+                # WebRTC subscribes with G_DBUS_SIGNAL_FLAGS_NO_MATCH_RULE and expects
+                # a unicast Request::Response signal addressed to the caller's unique name.
+                msg = dbus.lowlevel.SignalMessage(req_obj._path, REQUEST_IFACE, "Response")
+                if sender:
+                    msg.set_destination(sender)
+                msg.append(
+                    dbus.UInt32(code),
+                    dbus.Dictionary(results, signature="sv"),
+                    signature="ua{sv}",
+                )
+                self.bus.send_message(msg)
             finally:
                 try:
                     req_obj.remove_from_connection()
@@ -266,17 +309,24 @@ class ScreenCastPortal(dbus.service.Object):
         stoken = "".join(c if (c.isalnum() or c == "_") else "_" for c in stoken)
         clean_sender = sender.lstrip(":").replace(".", "_")
         sess_path = f"/org/freedesktop/portal/desktop/session/{clean_sender}/{stoken}"
-        sess = PortalSession(self.bus, sess_path, lambda p: self.sessions.pop(p, None))
+        sess = PortalSession(
+            self.bus,
+            sess_path,
+            sender,
+            self._producer_lock,
+            lambda p: self.sessions.pop(p, None),
+        )
         self.sessions[sess_path] = sess
-        self._emit_response(req_obj, 0, {"session_handle": dbus.String(sess_path)})
+        self._emit_response(req_obj, sender, 0, {"session_handle": dbus.String(sess_path)})
         return dbus.ObjectPath(req_path)
 
     @dbus.service.method(SCREENCAST_IFACE, in_signature="oa{sv}", out_signature="o", sender_keyword="sender")
     def SelectSources(self, session_handle, options, sender=None):
         req_path = self._make_request_path(sender, options)
         req_obj = PortalRequest(self.bus, req_path)
-        code = 0 if str(session_handle) in self.sessions else 2
-        self._emit_response(req_obj, code, {})
+        sess = self.sessions.get(str(session_handle))
+        code = 0 if (sess is not None and (not sess.owner or sess.owner == sender)) else 2
+        self._emit_response(req_obj, sender, code, {})
         return dbus.ObjectPath(req_path)
 
     @dbus.service.method(SCREENCAST_IFACE, in_signature="osa{sv}", out_signature="o", sender_keyword="sender")
@@ -284,17 +334,29 @@ class ScreenCastPortal(dbus.service.Object):
         req_path = self._make_request_path(sender, options)
         req_obj = PortalRequest(self.bus, req_path)
         sess = self.sessions.get(str(session_handle))
-        if sess is None:
-            self._emit_response(req_obj, 2, {})
+        if sess is None or (sess.owner and sender and sess.owner != sender):
+            self._emit_response(req_obj, sender, 2, {})
             return dbus.ObjectPath(req_path)
+
+        stream_id = self.counter
 
         def _start_worker():
             try:
-                if sess.producer is not None:
-                    sess.producer.stop()
-                prod = ScreenStreamProducer(f"rsl-screen-{self.counter}")
-                node_id, w, h = prod.start()
-                sess.producer = prod
+                with self._producer_lock:
+                    if sess._closed:
+                        self._emit_response(req_obj, sender, 2, {})
+                        return
+                    for other in list(self.sessions.values()):
+                        if other.producer is not None:
+                            other.producer.stop()
+                            other.producer = None
+                    prod = ScreenStreamProducer(f"rsl-screen-{stream_id}")
+                    node_id, w, h = prod.start()
+                    if sess._closed:
+                        prod.stop()
+                        self._emit_response(req_obj, sender, 2, {})
+                        return
+                    sess.producer = prod
                 stream_props = dbus.Dictionary({
                     "source_type": dbus.UInt32(1),
                     "size": dbus.Struct((dbus.Int32(w), dbus.Int32(h)), signature="ii"),
@@ -302,17 +364,20 @@ class ScreenCastPortal(dbus.service.Object):
                 streams = dbus.Array([
                     dbus.Struct((dbus.UInt32(node_id), stream_props), signature="ua{sv}")
                 ], signature="(ua{sv})")
-                self._emit_response(req_obj, 0, {"streams": streams})
+                self._emit_response(req_obj, sender, 0, {"streams": streams})
             except Exception as e:
                 sys.stderr.write(f"rsl-screencast-portal: Start failed: {e}\n")
                 sys.stderr.flush()
-                self._emit_response(req_obj, 2, {})
+                self._emit_response(req_obj, sender, 2, {})
 
         threading.Thread(target=_start_worker, daemon=True).start()
         return dbus.ObjectPath(req_path)
 
-    @dbus.service.method(SCREENCAST_IFACE, in_signature="oa{sv}", out_signature="h")
-    def OpenPipeWireRemote(self, session_handle, options):
+    @dbus.service.method(SCREENCAST_IFACE, in_signature="oa{sv}", out_signature="h", sender_keyword="sender")
+    def OpenPipeWireRemote(self, session_handle, options, sender=None):
+        sess = self.sessions.get(str(session_handle))
+        if sess is None or (sess.owner and sender and sess.owner != sender):
+            raise dbus.exceptions.DBusException("org.freedesktop.DBus.Error.AccessDenied")
         runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")
         pw_sock = os.path.join(runtime_dir, "pipewire-0")
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -491,6 +556,19 @@ mod tests {
         let text = fs::read_to_string(&script).unwrap();
         assert!(text.contains("org.freedesktop.portal.ScreenCast"));
         assert!(text.contains("VSOCK_SCREEN_PORT = 20006"));
+        assert!(text.contains("dbus.lowlevel.SignalMessage"));
+        assert!(text.contains("msg.set_destination(sender)"));
+        assert!(text.contains("max-buffers=2 leaky-type=downstream"));
+        assert!(text.contains("NameOwnerChanged"));
+        assert!(text.contains("sess.owner != sender"));
+        if Path::new("/usr/bin/python3").exists() {
+            let status = Command::new("/usr/bin/python3")
+                .args(["-m", "py_compile"])
+                .arg(&script)
+                .status()
+                .unwrap();
+            assert!(status.success(), "portal script must have valid Python syntax");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
