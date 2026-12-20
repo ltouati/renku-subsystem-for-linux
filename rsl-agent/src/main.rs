@@ -669,6 +669,24 @@ fn main() -> std::io::Result<()> {
         };
 
     #[cfg(target_os = "linux")]
+    let mut _screencast_portal: Option<rsl_agent::screencast::ScreencastPortalService> =
+        if enable_gui || guest_features.screen {
+            let (uid, gid) = default_user
+                .as_ref()
+                .map(|u| (u.uid, u.gid))
+                .unwrap_or((0, 0));
+            rsl_agent::screencast::ScreencastPortalService::start(
+                &xdg_runtime_dir,
+                uid,
+                gid,
+                guest_features.screen,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+    #[cfg(target_os = "linux")]
     let mut xwayland_child: Option<Child> =
         if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
             use std::os::unix::process::CommandExt;

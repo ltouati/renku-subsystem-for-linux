@@ -158,6 +158,42 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
             PkgManager::Apk | PkgManager::Dnf => pkgs.push("docker"),
         }
     }
+    if features.screen
+        && (!Path::new("/usr/bin/pipewire").exists()
+            || !any_exists(&[
+                "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstpipewire.so",
+                "/usr/lib64/gstreamer-1.0/libgstpipewire.so",
+                "/usr/lib/gstreamer-1.0/libgstpipewire.so",
+            ]))
+    {
+        match pm {
+            PkgManager::Apt => pkgs.extend_from_slice(&[
+                "pipewire",
+                "pipewire-bin",
+                "gstreamer1.0-tools",
+                "gstreamer1.0-plugins-base",
+                "gstreamer1.0-plugins-good",
+                "gstreamer1.0-pipewire",
+                "python3-dbus",
+                "python3-gi",
+                "gir1.2-gstreamer-1.0",
+            ]),
+            PkgManager::Apk => pkgs.extend_from_slice(&[
+                "pipewire",
+                "pipewire-tools",
+                "gst-plugin-pipewire",
+                "py3-dbus",
+                "py3-gobject3",
+            ]),
+            PkgManager::Dnf => pkgs.extend_from_slice(&[
+                "pipewire",
+                "pipewire-utils",
+                "pipewire-gstreamer",
+                "python3-dbus",
+                "python3-gobject",
+            ]),
+        }
+    }
     pkgs
 }
 

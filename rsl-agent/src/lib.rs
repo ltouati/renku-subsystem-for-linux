@@ -7,6 +7,8 @@ pub mod interop;
 pub mod ports;
 #[cfg(target_os = "linux")]
 pub mod pty;
+#[cfg(target_os = "linux")]
+pub mod screencast;
 pub mod user;
 #[cfg(target_os = "linux")]
 pub mod video;
@@ -959,6 +961,12 @@ fn build_base_command(
             cmd.env("SDL_VIDEODRIVER", "wayland");
             cmd.env("MOZ_ENABLE_WAYLAND", "1");
             cmd.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+        }
+        if xdg_dir.join("bus").exists() {
+            cmd.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                screencast::session_dbus_address(xdg_dir),
+            );
         }
         let x0_sock = Path::new("/tmp/.X11-unix/X0");
         if wl_sock.exists() && !x0_sock.exists() && Path::new("/usr/bin/Xwayland").exists() {
