@@ -6,7 +6,10 @@ Boots an ephemeral Haiku image in QEMU with nested KVM, injects the latest
 `haiku.hpkg`, `vmm-cli`, Linux kernel, and Ubuntu rootfs on a secondary BFS
 volume, and tests BOTH VirtIO-Net backends in a single run:
 
-  Phase 1 — User-mode NAT (`--net user,hostfwd=tcp:18080:8080`):
+  Phase 0 — Default User-mode NAT loopback isolation (`--net user`):
+    1. Verify guest -> 10.0.2.2:18081 is BLOCKED by default (`allow_host_loopback=false`)
+
+  Phase 1 — User-mode NAT with opt-in loopback (`--net user,loopback=on,hostfwd=tcp:18080:8080`):
     1. Verify Linux `virtio_net` probes `eth0` with MAC `52:54:00:12:34:56`
     2. Real DHCPv4 DISCOVER -> DHCPOFFER (`10.0.2.15`, gw `10.0.2.2`, dns `10.0.2.3`)
     3. ICMP Echo (`ping -c 3 10.0.2.2`)
@@ -72,6 +75,7 @@ if [ -z "$DATA_DIR" ]; then
 fi
 
 LOG="$DATA_DIR/test.log"
+VMM_DEFAULT_LOG="$DATA_DIR/vmm_default.log"
 VMM_USER_LOG="$DATA_DIR/vmm_user.log"
 VMM_TAP_LOG="$DATA_DIR/vmm_tap.log"
 exec >"$LOG" 2>&1
@@ -208,8 +212,26 @@ done
 EOF
 chmod 755 /tmp/hook_tap.sh
 
-# --- Phase 1: User-mode NAT ---
-run_guest_phase "USER" "user,hostfwd=tcp:18080:8080" "$DATA_DIR/guest_user_test.sh" "$VMM_USER_LOG" "/tmp/hook_user.sh"
+# Host helper for Phase 0 (Default User-mode NAT loopback block check):
+#   Listen on 127.0.0.1:18081 and verify guest CANNOT reach it without loopback=on
+cat > /tmp/hook_default.sh <<'EOF'
+#!/bin/sh
+OUT_LOG="$1"
+VMM_PID="$2"
+nc -l -p 18081 < /boot/home/vmm-data/payload.bin >/dev/null 2>&1 &
+NC_PID=$!
+while kill -0 "$VMM_PID" 2>/dev/null; do
+    sleep 0.2
+done
+kill "$NC_PID" 2>/dev/null || true
+EOF
+chmod 755 /tmp/hook_default.sh
+
+# --- Phase 0: Default User-mode NAT (host loopback blocked by default) ---
+run_guest_phase "DEFAULT" "user" "$DATA_DIR/guest_default_test.sh" "$VMM_DEFAULT_LOG" "/tmp/hook_default.sh"
+
+# --- Phase 1: User-mode NAT with opt-in loopback=on ---
+run_guest_phase "USER" "user,loopback=on,hostfwd=tcp:18080:8080" "$DATA_DIR/guest_user_test.sh" "$VMM_USER_LOG" "/tmp/hook_user.sh"
 
 # --- Phase 2: Direct L2 Haiku TAP ---
 echo "=== CONFIGURING_HAIKU_TAP ==="
@@ -224,6 +246,33 @@ cd /boot/home
 unmount "$DATA_DIR" 2>/dev/null || true
 sync
 shutdown -q
+"""
+
+GUEST_DEFAULT_TEST_SCRIPT = r"""set -e
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+ip link set lo up
+ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0
+ip route add default via 10.0.2.2
+python3 - <<'PY'
+import socket
+
+blocked = False
+try:
+    s = socket.create_connection(("10.0.2.2", 18081), timeout=3)
+    data = s.recv(16)
+    s.close()
+    if not data:
+        blocked = True
+except OSError as e:
+    print(f"DEFAULT_LOOPBACK_BLOCKED_ERR={e}")
+    blocked = True
+
+assert blocked, "Guest unexpectedly connected to host loopback 10.0.2.2:18081 without loopback=on!"
+print("TEST_DEFAULT_LOOPBACK_BLOCKED_OK")
+PY
+poweroff -f
 """
 
 GUEST_USER_TEST_TEMPLATE = r"""set -e
@@ -412,6 +461,7 @@ def main() -> int:
         data_img = tmp / "vmm-data.bfs"
         boot_script = tmp / "UserBootscript"
         locale_settings = tmp / "Locale settings"
+        guest_default_script = tmp / "guest_default_test.sh"
         guest_user_script = tmp / "guest_user_test.sh"
         guest_tap_script = tmp / "guest_tap_test.sh"
         payload_file = tmp / "payload.bin"
@@ -423,6 +473,7 @@ def main() -> int:
 
         boot_script.write_text(USER_BOOTSCRIPT)
         locale_settings.write_text("\n")
+        guest_default_script.write_text(GUEST_DEFAULT_TEST_SCRIPT)
         guest_user_script.write_text(
             GUEST_USER_TEST_TEMPLATE.replace("__PAYLOAD_SHA256__", payload_sha)
         )
@@ -477,6 +528,7 @@ def main() -> int:
                     f"cp :{LINUX_KERNEL} /myfs/vmlinux-6.6.14",
                     f"cp :{LINUX_DISK} /myfs/ubuntu-jammy.ext4",
                     f"cp :{payload_file} /myfs/payload.bin",
+                    f"cp :{guest_default_script} /myfs/guest_default_test.sh",
                     f"cp :{guest_user_script} /myfs/guest_user_test.sh",
                     f"cp :{guest_tap_script} /myfs/guest_tap_test.sh",
                     "quit",
@@ -512,6 +564,7 @@ def main() -> int:
 
         host_log = extract_bfs_file(data_img, "/myfs/test.log", tmp / "test.log")
         nc_log = extract_bfs_file(data_img, "/myfs/nc.log", tmp / "nc.log")
+        default_log = extract_bfs_file(data_img, "/myfs/vmm_default.log", tmp / "vmm_default.log")
         user_log = extract_bfs_file(data_img, "/myfs/vmm_user.log", tmp / "vmm_user.log")
         tap_log = extract_bfs_file(data_img, "/myfs/vmm_tap.log", tmp / "vmm_tap.log")
 
@@ -520,18 +573,24 @@ def main() -> int:
         if nc_log.strip() and not nc_log.startswith("<missing"):
             print("\n=== NC LOG ===")
             print(nc_log)
+        print("\n=== PHASE 0 (DEFAULT LOOPBACK BLOCKED) GUEST LOG (last 25 lines) ===")
+        print("\n".join(default_log.splitlines()[-25:]))
         print("\n=== PHASE 1 (USER NAT) GUEST LOG (last 50 lines) ===")
         print("\n".join(user_log.splitlines()[-50:]))
         print("\n=== PHASE 2 (HAIKU TAP) GUEST LOG (last 40 lines) ===")
         print("\n".join(tap_log.splitlines()[-40:]))
 
         required_host = [
+            "=== PHASE_DEFAULT_EXITED RC=0 ===",
             "=== PHASE_USER_EXITED RC=0 ===",
             "=== HOST_USER_HOSTFWD_PASS ===",
             "=== PHASE_TAP_EXITED RC=0 ===",
             "=== HOST_TAP_PING_PASS ===",
             "=== HOST_TAP_HTTP_PASS ===",
             "=== QEMU_NET_SUITE_DONE ===",
+        ]
+        required_default = [
+            "TEST_DEFAULT_LOOPBACK_BLOCKED_OK",
         ]
         required_user = [
             "TEST_MAC_OK",
@@ -551,6 +610,9 @@ def main() -> int:
         for m in required_host:
             if m not in host_log:
                 missing.append(f"host:{m}")
+        for m in required_default:
+            if m not in default_log:
+                missing.append(f"default:{m}")
         for m in required_user:
             if m not in user_log:
                 missing.append(f"user:{m}")
