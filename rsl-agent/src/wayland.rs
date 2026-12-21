@@ -2104,6 +2104,14 @@ fn create_keymap_memfd(keymap_text: &str) -> io::Result<(OwnedFd, u32)> {
 /// Probe `/dev/dri/renderD128` (VirtIO-GPU 3D render node) and return `(fd, st_rdev)`.
 #[cfg(target_os = "linux")]
 fn probe_drm_render_node() -> Option<(Arc<OwnedFd>, u64)> {
+    // In VirtIO-GPU Venus mode (CAPSET_VENUS without CAPSET_VIRGL), SHAREABLE HOST3D
+    // DMA-BUFs live in host GPU VRAM and are neither CPU-mappable via DRM_IOCTL_VIRTGPU_MAP
+    // nor readable via VirGL DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST. Do not advertise
+    // zwp_linux_dmabuf_v1 so Wayland clients (Chrome, GTK, Xwayland) present via wl_shm ->
+    // IVSHMEM zero-copy while still using hardware Venus Vulkan/Zink inside their GPU process.
+    if crate::has_virtio_gpu_venus_context_init() {
+        return None;
+    }
     let raw = unsafe {
         libc::open(
             c"/dev/dri/renderD128".as_ptr(),

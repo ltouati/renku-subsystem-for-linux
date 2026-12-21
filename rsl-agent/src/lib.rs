@@ -900,7 +900,7 @@ impl PreExecCreds {
 /// `VIRTIO_GPU_F_CONTEXT_INIT` (feature bit 4), indicating native host-visible
 /// `CAPSET_VENUS` hardware Vulkan is active.
 #[cfg(target_os = "linux")]
-fn has_virtio_gpu_venus_context_init() -> bool {
+pub(crate) fn has_virtio_gpu_venus_context_init() -> bool {
     let Ok(entries) = std::fs::read_dir("/sys/bus/virtio/drivers/virtio_gpu") else {
         return false;
     };
@@ -952,13 +952,14 @@ pub fn augment_browser_gpu_args(argv: &[String], has_hw_venus: bool) -> Vec<Stri
         out.push("--enable-unsafe-webgpu".to_string());
     }
     if has_hw_venus {
+        // Keep ANGLE on hardware Venus Vulkan while letting Ozone Wayland present
+        // over wl_shm -> IVSHMEM (Skia's --enable-features=Vulkan display output is
+        // incompatible with --ozone-platform=wayland without zwp_linux_dmabuf_v1).
         for (flag, arg) in [
             ("--ignore-gpu-blocklist", "--ignore-gpu-blocklist"),
-            ("--enable-features", "--enable-features=Vulkan"),
             ("--use-gl", "--use-gl=angle"),
             ("--use-angle", "--use-angle=vulkan"),
             ("--enable-gpu-rasterization", "--enable-gpu-rasterization"),
-            ("--enable-zero-copy", "--enable-zero-copy"),
         ] {
             if !has_flag(flag) {
                 out.push(arg.to_string());
@@ -1900,11 +1901,9 @@ mod tests {
                 "/usr/bin/google-chrome-stable",
                 "--enable-unsafe-webgpu",
                 "--ignore-gpu-blocklist",
-                "--enable-features=Vulkan",
                 "--use-gl=angle",
                 "--use-angle=vulkan",
                 "--enable-gpu-rasterization",
-                "--enable-zero-copy",
                 "https://example.com",
             ]
         );
