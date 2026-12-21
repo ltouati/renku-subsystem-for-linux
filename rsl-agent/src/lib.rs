@@ -952,13 +952,13 @@ pub fn augment_browser_gpu_args(argv: &[String], has_hw_venus: bool) -> Vec<Stri
         out.push("--enable-unsafe-webgpu".to_string());
     }
     if has_hw_venus {
-        // Keep ANGLE on hardware Venus Vulkan while letting Ozone Wayland present
-        // over wl_shm -> IVSHMEM (Skia's --enable-features=Vulkan display output is
-        // incompatible with --ozone-platform=wayland without zwp_linux_dmabuf_v1).
+        // Route ANGLE through Mesa Zink -> hardware VirtIO-GPU Venus so
+        // glReadPixels uses HOST_CACHED (WB) staging buffers while Ozone Wayland
+        // presents over wl_shm -> IVSHMEM zero-copy.
         for (flag, arg) in [
             ("--ignore-gpu-blocklist", "--ignore-gpu-blocklist"),
             ("--use-gl", "--use-gl=angle"),
-            ("--use-angle", "--use-angle=vulkan"),
+            ("--use-angle", "--use-angle=gl"),
             ("--enable-gpu-rasterization", "--enable-gpu-rasterization"),
         ] {
             if !has_flag(flag) {
@@ -1893,7 +1893,7 @@ mod tests {
                 "https://example.com",
             ]
         );
-        // With hardware Venus: WebGPU + full ANGLE Vulkan + GPU rasterization (no SwiftShader forced)
+        // With hardware Venus: WebGPU + ANGLE-GL (Zink->Venus) + GPU rasterization (no SwiftShader forced)
         let hw = augment_browser_gpu_args(&chrome, true);
         assert_eq!(
             hw,
@@ -1902,7 +1902,7 @@ mod tests {
                 "--enable-unsafe-webgpu",
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
-                "--use-angle=vulkan",
+                "--use-angle=gl",
                 "--enable-gpu-rasterization",
                 "https://example.com",
             ]
