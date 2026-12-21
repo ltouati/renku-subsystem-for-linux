@@ -173,7 +173,7 @@ jobs:
       - name: Verify rsl-tray & rsl-gui Deskbar resources
         run: |
           set -euo pipefail
-          cargo test -p rsl-gui --test tray_resources -- --nocapture
+          RSL_REQUIRE_HAIKU_TRAY=1 cargo test -p rsl-gui --test tray_resources -- --nocapture
 
       - name: Fetch & verify runtime assets (vmlinux-7.3.9 + VirGL libs)
         env:

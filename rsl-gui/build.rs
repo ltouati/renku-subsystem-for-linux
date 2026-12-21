@@ -291,15 +291,22 @@ fn main() {
             tray_rsrc.display()
         );
         let mut elf_bytes = fs::read(&tray_out).expect("read compiled rsl-tray");
+        assert!(
+            elf_bytes.starts_with(b"\x7fELF"),
+            "expected ELF binary at {}",
+            tray_out.display()
+        );
         elf_bytes.extend_from_slice(&rsrc_bytes[4..]);
         fs::write(&tray_out, &elf_bytes).expect("write resource-embedded rsl-tray");
     }
 
     // Copy `rsl-tray` and `rsl_icon.rsrc` next to the cargo output binaries so deployment is effortless.
     if let Some(profile_dir) = find_profile_dir(&out_dir) {
-        let _ = fs::copy(&tray_out, profile_dir.join("rsl-tray"));
+        fs::copy(&tray_out, profile_dir.join("rsl-tray"))
+            .expect("copy rsl-tray to cargo profile directory");
         if gui_rsrc.exists() {
-            let _ = fs::copy(&gui_rsrc, profile_dir.join("rsl_icon.rsrc"));
+            fs::copy(&gui_rsrc, profile_dir.join("rsl_icon.rsrc"))
+                .expect("copy rsl_icon.rsrc to cargo profile directory");
         }
     }
 

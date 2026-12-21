@@ -92,6 +92,9 @@ fn test_built_haiku_rsl_tray_embeds_beos_app_sig_and_icon() {
         .expect("rsl-gui has workspace parent")
         .to_path_buf();
 
+    let require_built = std::env::var("RSL_REQUIRE_HAIKU_TRAY").ok().as_deref() == Some("1");
+    let mut checked = 0usize;
+
     for profile in ["release", "debug"] {
         let tray_bin = workspace_root
             .join("target/x86_64-unknown-haiku")
@@ -100,6 +103,7 @@ fn test_built_haiku_rsl_tray_embeds_beos_app_sig_and_icon() {
         if !tray_bin.is_file() {
             continue;
         }
+        checked += 1;
         let bytes = fs::read(&tray_bin).expect("read built rsl-tray binary");
         assert!(
             contains_subslice(&bytes, b"BEOS:APP_SIG"),
@@ -115,6 +119,13 @@ fn test_built_haiku_rsl_tray_embeds_beos_app_sig_and_icon() {
             contains_subslice(&bytes, b"BEOS:ICON") && contains_subslice(&bytes, b"ncif"),
             "{} is missing embedded HVIF BEOS:ICON resource",
             tray_bin.display()
+        );
+    }
+
+    if require_built {
+        assert!(
+            checked > 0,
+            "RSL_REQUIRE_HAIKU_TRAY=1 set, but no target/x86_64-unknown-haiku/{{release,debug}}/rsl-tray binary was found"
         );
     }
 }

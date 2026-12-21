@@ -186,8 +186,10 @@ def main() -> None:
                 )
             elif b"BEOS:APP_SIG" not in rsl_gui_staged.read_bytes():
                 rsrc_bytes = gui_rsrc.read_bytes()
-                if not rsrc_bytes.startswith(b"RS\x00\x00"):
+                if not rsrc_bytes.startswith(b"RS\x00\x00") or len(rsrc_bytes) <= 4:
                     sys.exit(f"ERROR: invalid Haiku .rsrc header in '{gui_rsrc}'")
+                if not rsl_gui_staged.read_bytes().startswith(b"\x7fELF"):
+                    sys.exit(f"ERROR: expected ELF binary at '{rsl_gui_staged}'")
                 with rsl_gui_staged.open("ab") as fh:
                     fh.write(rsrc_bytes[4:])
 
