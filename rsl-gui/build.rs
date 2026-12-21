@@ -225,7 +225,15 @@ fn main() {
 
     let gui_rsrc = out_dir.join("rsl_icon.rsrc");
     let tray_rsrc = out_dir.join("rsl_tray.rsrc");
-    if Path::new(&rc_bin).exists() || is_native_haiku {
+    let allow_missing = env::var("RSL_ALLOW_MISSING_XRES").as_deref() == Ok("1");
+    let has_rc = Path::new(&rc_bin).exists() || is_native_haiku;
+    let has_xres = Path::new(&xres_bin).exists() || is_native_haiku;
+    assert!(
+        has_rc && has_xres || allow_missing,
+        "RenkuOS rc ({rc_bin}) and xres ({xres_bin}) are required to embed BEOS:APP_SIG and \
+         BEOS:ICON into rsl-tray (set HAIKU_RC/HAIKU_XRES or RSL_ALLOW_MISSING_XRES=1 to bypass)"
+    );
+    if has_rc {
         let st1 = Command::new(&rc_bin)
             .arg("-o")
             .arg(&gui_rsrc)
@@ -242,7 +250,7 @@ fn main() {
             .expect("failed to invoke RenkuOS rc for rsl_tray.rdef");
         assert!(st2.success(), "rc rsl_tray.rdef failed with {st2}");
 
-        if Path::new(&xres_bin).exists() || is_native_haiku {
+        if has_xres {
             let xst = Command::new(&xres_bin)
                 .arg("-o")
                 .arg(&tray_out)
