@@ -941,19 +941,28 @@ pub fn augment_browser_gpu_args(argv: &[String], has_hw_venus: bool) -> Vec<Stri
         || argv
             .iter()
             .skip(1)
-            .any(|a| matches!(a.as_str(), "--version" | "-v" | "--help" | "-h"))
+            .any(|a| matches!(a.as_str(), "--version" | "-v" | "--help" | "-h" | "--disable-gpu"))
     {
         return argv.to_vec();
     }
-    let mut out = Vec::with_capacity(argv.len() + 3);
+    let mut out = Vec::with_capacity(argv.len() + 8);
     out.push(prog.clone());
     let has_flag = |f: &str| argv.iter().skip(1).any(|a| a == f || a.starts_with(&format!("{f}=")));
     if !has_flag("--enable-unsafe-webgpu") {
         out.push("--enable-unsafe-webgpu".to_string());
     }
     if has_hw_venus {
-        if !has_flag("--ignore-gpu-blocklist") {
-            out.push("--ignore-gpu-blocklist".to_string());
+        for (flag, arg) in [
+            ("--ignore-gpu-blocklist", "--ignore-gpu-blocklist"),
+            ("--enable-features", "--enable-features=Vulkan"),
+            ("--use-gl", "--use-gl=angle"),
+            ("--use-angle", "--use-angle=vulkan"),
+            ("--enable-gpu-rasterization", "--enable-gpu-rasterization"),
+            ("--enable-zero-copy", "--enable-zero-copy"),
+        ] {
+            if !has_flag(flag) {
+                out.push(arg.to_string());
+            }
         }
     } else if !has_flag("--enable-unsafe-swiftshader") && !has_flag("--ignore-gpu-blocklist") {
         out.push("--enable-unsafe-swiftshader".to_string());
@@ -1065,7 +1074,12 @@ fn build_base_command(
         if ssh_sock.exists() {
             cmd.env("SSH_AUTH_SOCK", ssh_sock);
         }
-        if !has_hw_venus && Path::new("/usr/share/vulkan/icd.d/lvp_icd.json").exists() {
+        if has_hw_venus {
+            if Path::new("/usr/share/vulkan/icd.d/virtio_icd.json").exists() {
+                cmd.env("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/virtio_icd.json");
+                cmd.env("MESA_LOADER_DRIVER_OVERRIDE", "zink");
+            }
+        } else if Path::new("/usr/share/vulkan/icd.d/lvp_icd.json").exists() {
             cmd.env("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
         }
     }
@@ -1878,7 +1892,7 @@ mod tests {
                 "https://example.com",
             ]
         );
-        // With hardware Venus: WebGPU + ignore GPU blocklist (no SwiftShader forced)
+        // With hardware Venus: WebGPU + full ANGLE Vulkan + GPU rasterization (no SwiftShader forced)
         let hw = augment_browser_gpu_args(&chrome, true);
         assert_eq!(
             hw,
@@ -1886,14 +1900,21 @@ mod tests {
                 "/usr/bin/google-chrome-stable",
                 "--enable-unsafe-webgpu",
                 "--ignore-gpu-blocklist",
+                "--enable-features=Vulkan",
+                "--use-gl=angle",
+                "--use-angle=vulkan",
+                "--enable-gpu-rasterization",
+                "--enable-zero-copy",
                 "https://example.com",
             ]
         );
-        // Non-browser commands and --version are untouched
+        // Non-browser commands, --version, and explicit --disable-gpu are untouched
         let sh = vec!["/bin/bash".to_string(), "-l".to_string()];
         assert_eq!(augment_browser_gpu_args(&sh, false), sh);
         let ver = vec!["google-chrome".to_string(), "--version".to_string()];
         assert_eq!(augment_browser_gpu_args(&ver, false), ver);
+        let nogpu = vec!["google-chrome".to_string(), "--disable-gpu".to_string()];
+        assert_eq!(augment_browser_gpu_args(&nogpu, true), nogpu);
         // Existing caller flags are not duplicated
         let custom = vec![
             "chromium".to_string(),
