@@ -64,6 +64,28 @@ fn test_rsl_tray_protocol_and_out_of_line_instantiate() {
 }
 
 #[test]
+fn test_precompiled_rsrc_files_are_valid_haiku_containers() {
+    for (file, sig) in [
+        ("native/rsl_tray.rsrc", b"application/x-vnd.RSL-Tray".as_slice()),
+        ("native/rsl_icon.rsrc", b"application/x-vnd.RSL-GuiBridge".as_slice()),
+    ] {
+        let bytes = fs::read(crate_root().join(file)).expect("read precompiled .rsrc");
+        assert!(
+            bytes.starts_with(b"RS\0\0") && bytes.len() > 64,
+            "{file} must start with Haiku RS\\0\\0 resource magic"
+        );
+        assert!(
+            contains_subslice(&bytes, b"BEOS:APP_SIG") && contains_subslice(&bytes, sig),
+            "{file} must contain BEOS:APP_SIG"
+        );
+        assert!(
+            contains_subslice(&bytes, b"BEOS:ICON") && contains_subslice(&bytes, b"ncif"),
+            "{file} must contain HVIF BEOS:ICON"
+        );
+    }
+}
+
+#[test]
 fn test_built_haiku_rsl_tray_embeds_beos_app_sig_and_icon() {
     let workspace_root = crate_root()
         .parent()

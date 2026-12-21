@@ -86,6 +86,8 @@ fn main() {
         "native/rsl_icon_hvif.h",
         "native/rsl_icon.rdef",
         "native/rsl_tray.rdef",
+        "native/rsl_icon.rsrc",
+        "native/rsl_tray.rsrc",
     ] {
         println!("cargo:rerun-if-changed={src}");
     }
@@ -246,14 +248,8 @@ fn main() {
 
     let gui_rsrc = out_dir.join("rsl_icon.rsrc");
     let tray_rsrc = out_dir.join("rsl_tray.rsrc");
-    let allow_missing = env::var("RSL_ALLOW_MISSING_XRES").as_deref() == Ok("1");
     let has_rc = Path::new(&rc_bin).exists() || is_native_haiku;
     let has_xres = Path::new(&xres_bin).exists() || is_native_haiku;
-    assert!(
-        has_rc && has_xres || allow_missing,
-        "RenkuOS rc ({rc_bin}) and xres ({xres_bin}) are required to embed BEOS:APP_SIG and \
-         BEOS:ICON into rsl-tray (set HAIKU_RC/HAIKU_XRES or RSL_ALLOW_MISSING_XRES=1 to bypass)"
-    );
     if has_rc {
         let st1 = Command::new(&rc_bin)
             .arg("-o")
@@ -270,16 +266,33 @@ fn main() {
             .status()
             .expect("failed to invoke RenkuOS rc for rsl_tray.rdef");
         assert!(st2.success(), "rc rsl_tray.rdef failed with {st2}");
+    } else {
+        fs::copy("native/rsl_icon.rsrc", &gui_rsrc)
+            .expect("copy fallback native/rsl_icon.rsrc");
+        fs::copy("native/rsl_tray.rsrc", &tray_rsrc)
+            .expect("copy fallback native/rsl_tray.rsrc");
+    }
 
-        if has_xres {
-            let xst = Command::new(&xres_bin)
-                .arg("-o")
-                .arg(&tray_out)
-                .arg(&tray_rsrc)
-                .status()
-                .expect("failed to invoke RenkuOS xres for rsl-tray");
-            assert!(xst.success(), "xres rsl-tray failed with {xst}");
-        }
+    if has_xres {
+        let xst = Command::new(&xres_bin)
+            .arg("-o")
+            .arg(&tray_out)
+            .arg(&tray_rsrc)
+            .status()
+            .expect("failed to invoke RenkuOS xres for rsl-tray");
+        assert!(xst.success(), "xres rsl-tray failed with {xst}");
+    } else {
+        // Pure-Rust xres equivalent: strip the 4-byte standalone "RS\0\0" header
+        // and append the Haiku ELF resource container verbatim to the ELF binary.
+        let rsrc_bytes = fs::read(&tray_rsrc).expect("read rsl_tray.rsrc");
+        assert!(
+            rsrc_bytes.starts_with(b"RS\0\0") && rsrc_bytes.len() > 4,
+            "invalid Haiku .rsrc header in {}",
+            tray_rsrc.display()
+        );
+        let mut elf_bytes = fs::read(&tray_out).expect("read compiled rsl-tray");
+        elf_bytes.extend_from_slice(&rsrc_bytes[4..]);
+        fs::write(&tray_out, &elf_bytes).expect("write resource-embedded rsl-tray");
     }
 
     // Copy `rsl-tray` and `rsl_icon.rsrc` next to the cargo output binaries so deployment is effortless.

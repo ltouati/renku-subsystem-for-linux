@@ -171,16 +171,25 @@ def main() -> None:
         for rel_dst, src in required_bins.items():
             copy_exec(src, stage / rel_dst)
 
-        # Ensure rsl-gui has its HVIF icon + app signature attached via xres.
+        # Ensure rsl-gui has its HVIF icon + app signature attached via xres (or pure-Python fallback).
         rsl_gui_staged = stage / "bin/rsl-gui"
         rsl_tray_staged = stage / "data/rsl/rsl-tray"
         gui_rsrc = renku_rel / "rsl_icon.rsrc"
+        if not gui_rsrc.is_file():
+            gui_rsrc = VMM_ROOT / "rsl-gui/native/rsl_icon.rsrc"
         xres_tool = find_xres_tool(DEFAULT_RENKU_SYSROOT)
-        if gui_rsrc.is_file() and xres_tool is not None:
-            subprocess.run(
-                [str(xres_tool), "-o", str(rsl_gui_staged), str(gui_rsrc)],
-                check=True,
-            )
+        if gui_rsrc.is_file():
+            if xres_tool is not None:
+                subprocess.run(
+                    [str(xres_tool), "-o", str(rsl_gui_staged), str(gui_rsrc)],
+                    check=True,
+                )
+            elif b"BEOS:APP_SIG" not in rsl_gui_staged.read_bytes():
+                rsrc_bytes = gui_rsrc.read_bytes()
+                if not rsrc_bytes.startswith(b"RS\x00\x00"):
+                    sys.exit(f"ERROR: invalid Haiku .rsrc header in '{gui_rsrc}'")
+                with rsl_gui_staged.open("ab") as fh:
+                    fh.write(rsrc_bytes[4:])
 
         # Verify both Deskbar tray replicant and GUI bridge embed their RenkuOS resources.
         verify_haiku_resources(rsl_tray_staged, b"application/x-vnd.RSL-Tray")
