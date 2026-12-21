@@ -56,6 +56,17 @@ fn resolve_lib_dirs(nvmm: &str) -> (String, String, Option<String>) {
     (devel_lib, sys_lib, Some(gcc_lib))
 }
 
+fn find_in_path(name: &str) -> Option<String> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
     // OUT_DIR is typically .../target/<triple>/<profile>/build/<crate>-<hash>/out
     let profile = env::var("PROFILE").ok()?;
@@ -213,14 +224,24 @@ fn main() {
     } else if is_native_haiku {
         "rc".to_owned()
     } else {
-        format!("{nvmm}/generated.x86_64/objects/linux/x86_64/release/tools/rc/rc")
+        let local = format!("{nvmm}/generated.x86_64/objects/linux/x86_64/release/tools/rc/rc");
+        if Path::new(&local).is_file() {
+            local
+        } else {
+            find_in_path("rc").unwrap_or(local)
+        }
     };
     let xres_bin = if let Ok(explicit) = env::var("HAIKU_XRES") {
         explicit
     } else if is_native_haiku {
         "xres".to_owned()
     } else {
-        format!("{nvmm}/generated.x86_64/objects/linux/x86_64/release/tools/xres")
+        let local = format!("{nvmm}/generated.x86_64/objects/linux/x86_64/release/tools/xres");
+        if Path::new(&local).is_file() {
+            local
+        } else {
+            find_in_path("xres").unwrap_or(local)
+        }
     };
 
     let gui_rsrc = out_dir.join("rsl_icon.rsrc");

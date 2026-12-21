@@ -170,6 +170,11 @@ jobs:
             exit 1
           fi
 
+      - name: Verify rsl-tray & rsl-gui Deskbar resources
+        run: |
+          set -euo pipefail
+          cargo test -p rsl-gui --test tray_resources -- --nocapture
+
       - name: Fetch & verify runtime assets (vmlinux-7.3.9 + VirGL libs)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -69,6 +69,28 @@ def find_package_tool(renku_sysroot: Path) -> Path:
     )
 
 
+def find_xres_tool(renku_sysroot: Path) -> Path | None:
+    native = shutil.which("xres")
+    if native:
+        return Path(native)
+    cross = renku_sysroot / "generated.x86_64/objects/linux/x86_64/release/tools/xres"
+    return cross if cross.is_file() else None
+
+
+def verify_haiku_resources(bin_path: Path, expected_sig: bytes) -> None:
+    data = bin_path.read_bytes()
+    missing = []
+    if b"BEOS:APP_SIG" not in data or expected_sig not in data:
+        missing.append(f"BEOS:APP_SIG ({expected_sig.decode()})")
+    if b"BEOS:ICON" not in data or b"ncif" not in data:
+        missing.append("BEOS:ICON (HVIF)")
+    if missing:
+        sys.exit(
+            f"ERROR: '{bin_path}' is missing required RenkuOS resources: {', '.join(missing)}. "
+            "Ensure rc/xres ran during build."
+        )
+
+
 def copy_exec(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
@@ -148,6 +170,29 @@ def main() -> None:
         stage = Path(tmp)
         for rel_dst, src in required_bins.items():
             copy_exec(src, stage / rel_dst)
+
+        # Ensure rsl-gui has its HVIF icon + app signature attached via xres.
+        rsl_gui_staged = stage / "bin/rsl-gui"
+        rsl_tray_staged = stage / "data/rsl/rsl-tray"
+        gui_rsrc = renku_rel / "rsl_icon.rsrc"
+        xres_tool = find_xres_tool(DEFAULT_RENKU_SYSROOT)
+        if gui_rsrc.is_file() and xres_tool is not None:
+            subprocess.run(
+                [str(xres_tool), "-o", str(rsl_gui_staged), str(gui_rsrc)],
+                check=True,
+            )
+
+        # Verify both Deskbar tray replicant and GUI bridge embed their RenkuOS resources.
+        verify_haiku_resources(rsl_tray_staged, b"application/x-vnd.RSL-Tray")
+        verify_haiku_resources(rsl_gui_staged, b"application/x-vnd.RSL-GuiBridge")
+
+        # Refresh BFS MIME attributes when running natively on RenkuOS / Haiku.
+        mimeset = shutil.which("mimeset")
+        if mimeset:
+            subprocess.run(
+                [mimeset, "-f", str(rsl_tray_staged), str(rsl_gui_staged)],
+                check=False,
+            )
 
         # Install user-session launch_daemon job (`data/user_launch/` is read by RenkuOS user launch_daemon)
         launch_src = VMM_ROOT / "packaging/rsl.launch"
