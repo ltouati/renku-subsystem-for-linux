@@ -294,7 +294,9 @@
       status: "fail",
       available: typeof VideoDecoder !== "undefined" && typeof VideoEncoder !== "undefined",
       h264DecodeHw: false,
+      hevcDecodeHw: false,
       vp9DecodeHw: false,
+      av1DecodeHw: false,
       h264EncodeHw: false,
       loopbackDecodedFrames: 0,
       loopbackNonBlackRatio: 0,
@@ -315,12 +317,24 @@
         codedHeight: 720,
         hardwareAcceleration: "prefer-hardware",
       });
+      const hevcDec = await VideoDecoder.isConfigSupported({
+        codec: "hvc1.1.6.L93.B0",
+        codedWidth: 1280,
+        codedHeight: 720,
+        hardwareAcceleration: "prefer-hardware",
+      }).catch(() => ({ supported: false }));
       const vp9Dec = await VideoDecoder.isConfigSupported({
         codec: "vp09.00.10.08",
         codedWidth: 1280,
         codedHeight: 720,
         hardwareAcceleration: "prefer-hardware",
       });
+      const av1Dec = await VideoDecoder.isConfigSupported({
+        codec: "av01.0.04M.08",
+        codedWidth: 1280,
+        codedHeight: 720,
+        hardwareAcceleration: "prefer-hardware",
+      }).catch(() => ({ supported: false }));
       const h264Enc = await VideoEncoder.isConfigSupported({
         codec: "avc1.42001f",
         width: 320,
@@ -330,7 +344,9 @@
         hardwareAcceleration: "prefer-hardware",
       });
       result.h264DecodeHw = Boolean(h264Dec.supported);
+      result.hevcDecodeHw = Boolean(hevcDec.supported);
       result.vp9DecodeHw = Boolean(vp9Dec.supported);
+      result.av1DecodeHw = Boolean(av1Dec.supported);
       result.h264EncodeHw = Boolean(h264Enc.supported);
 
       // Run a live 15-frame WebCodecs H.264 encode -> decode loopback onto wcCanvas
@@ -400,10 +416,10 @@
       result.status = ok ? "ok" : "fail";
       setBadge("badgeWc", ok ? "PASS" : "FAIL", ok ? "ok" : "err");
       statsEl.textContent =
-        `HW Config Support: H.264 dec=${result.h264DecodeHw}, VP9 dec=${result.vp9DecodeHw}, H.264 enc=${result.h264EncodeHw}\n` +
+        `HW Support: H.264=${result.h264DecodeHw}, HEVC=${result.hevcDecodeHw}, VP9=${result.vp9DecodeHw}, AV1=${result.av1DecodeHw}, Enc=${result.h264EncodeHw}\n` +
         `Loopback: ${chunks.length} encoded -> ${decoded} decoded frames\n` +
         `Non-black: ${(lastPix.nonBlackRatio * 100).toFixed(1)}% (luma=${lastPix.meanLuma})`;
-      log(`WebCodecs: ${result.status.toUpperCase()} (h264Dec=${result.h264DecodeHw}, vp9Dec=${result.vp9DecodeHw}, h264Enc=${result.h264EncodeHw}, loopback=${decoded}f)`);
+      log(`WebCodecs: ${result.status.toUpperCase()} (h264=${result.h264DecodeHw}, hevc=${result.hevcDecodeHw}, vp9=${result.vp9DecodeHw}, av1=${result.av1DecodeHw}, enc=${result.h264EncodeHw}, loopback=${decoded}f)`);
     } catch (err) {
       result.error = String(err);
       setBadge("badgeWc", "FAIL", "err");

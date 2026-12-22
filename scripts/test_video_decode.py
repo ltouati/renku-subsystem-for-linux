@@ -173,6 +173,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Export LIBVA_DRIVER_NAME=rsl pointing at built rsl_drv_video.so.",
     )
     parser.add_argument(
+        "--samples-dir",
+        default=None,
+        help="Directory containing pre-generated h264.mp4 and vp9.webm (skips ffmpeg).",
+    )
+    parser.add_argument(
         "--chrome",
         default=None,
         help="Path to Chrome/Chromium binary (auto-detected by default).",
@@ -190,8 +195,17 @@ def main(argv: list[str] | None = None) -> int:
     profile_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        print("Generating 720p30 H.264 & VP9 test clips via ffmpeg...", flush=True)
-        generate_samples(sample_dir, args.duration)
+        if args.samples_dir:
+            sample_dir = Path(args.samples_dir)
+            if not (sample_dir / "h264.mp4").is_file() or not (sample_dir / "vp9.webm").is_file():
+                print(
+                    f"ERROR: --samples-dir '{sample_dir}' must contain h264.mp4 and vp9.webm",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            print("Generating 720p30 H.264 & VP9 test clips via ffmpeg...", flush=True)
+            generate_samples(sample_dir, args.duration)
 
         report_event = threading.Event()
         latest_report: dict[str, Any] = {}
@@ -255,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
             "--autoplay-policy=no-user-gesture-required",
             "--no-first-run",
             "--ignore-gpu-blocklist",
+            "--use-gl=angle",
+            "--use-angle=gl",
+            "--enable-gpu-rasterization",
             "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks",
         ]
         if args.headless:

@@ -4,9 +4,11 @@
 pub mod client;
 pub mod daemon;
 pub mod distro;
+pub mod doctor;
 pub mod hostenv;
 pub mod interop;
 pub mod launcher;
+pub mod oci;
 pub mod provision;
 pub mod router;
 pub mod shortcuts;

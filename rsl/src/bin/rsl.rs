@@ -202,6 +202,18 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_DISK_SIZE_GB)]
     disk_size_gb: u64,
 
+    /// Run self-diagnostics checking NVMM, kernel, Venus GPU, VA-API codecs, storage, and routes
+    #[arg(long)]
+    doctor: bool,
+
+    /// Emit machine-readable JSON output for `--doctor`
+    #[arg(long)]
+    json: bool,
+
+    /// Import a Linux distribution directly from an OCI/Docker image (e.g. `--import-oci arch archlinux:latest`)
+    #[arg(long, num_args = 2, value_names = ["NAME", "IMAGE"])]
+    import_oci: Option<Vec<String>>,
+
     /// Command and arguments to execute inside Linux (omit for interactive login shell)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -615,6 +627,44 @@ fn cmd_import_distro(args: &Args, name: &str, source: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_import_oci_distro(args: &Args, name: &str, image_ref: &str) -> ExitCode {
+    if let Err(e) = validate_distro_name(name) {
+        eprintln!("rsl --import-oci failed: {e}");
+        return ExitCode::from(1);
+    }
+    let work_dir = std::env::temp_dir().join(format!(
+        "rsl-oci-import-{}-{}",
+        std::process::id(),
+        name
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&work_dir) {
+            eprintln!("rsl --import-oci failed creating staging dir: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    let tar_path = work_dir.join("rootfs.tar.gz");
+    println!("Pulling OCI image '{image_ref}' (linux/amd64)...");
+    let pull_res = rsl::oci::pull_oci_image_to_rootfs_tarball(image_ref, &work_dir, &tar_path);
+    let exit = match pull_res {
+        Ok(parsed) => {
+            println!(
+                "Verified & flattened {}/{}:{} -> provisioning QCOW2 disk...",
+                parsed.registry, parsed.repository, parsed.reference
+            );
+            cmd_import_distro(args, name, &tar_path)
+        }
+        Err(e) => {
+            eprintln!("rsl --import-oci failed: {e}");
+            ExitCode::from(1)
+        }
+    };
+    let _ = fs::remove_dir_all(&work_dir);
+    exit
+}
+
 fn cmd_export_distro(sock: &Path, name: &str, out_path: &Path) -> ExitCode {
     ensure_rsld_running(sock);
     match client_switch_distro(sock, name, true) {
@@ -757,6 +807,25 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    if args.doctor {
+        let kernel = discover_kernel_path().ok();
+        let report = rsl::doctor::run_doctor(&sock, kernel.as_deref());
+        if args.json {
+            println!("{}", report.format_json());
+        } else {
+            print!("{}", report.format_text());
+        }
+        return if report.has_failures() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    if let Some(ref pair) = args.import_oci {
+        return cmd_import_oci_distro(&args, &pair[0], &pair[1]);
     }
 
     if let Some(ref kind) = args.install {

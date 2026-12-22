@@ -57,7 +57,10 @@ pub const VA_STATUS_ERROR_TIMEDOUT: VAStatus = 0x0000_0023;
 pub const VA_PROFILE_H264_MAIN: VAProfile = 6;
 pub const VA_PROFILE_H264_HIGH: VAProfile = 7;
 pub const VA_PROFILE_H264_CONSTRAINED_BASELINE: VAProfile = 13;
+pub const VA_PROFILE_HEVC_MAIN: VAProfile = 17;
+pub const VA_PROFILE_HEVC_MAIN10: VAProfile = 18;
 pub const VA_PROFILE_VP9_PROFILE0: VAProfile = 19;
+pub const VA_PROFILE_AV1_PROFILE0: VAProfile = 32;
 
 // Entrypoints
 pub const VA_ENTRYPOINT_VLD: VAEntrypoint = 1;
@@ -433,6 +436,82 @@ pub struct VASliceParameterBufferVP9Prefix {
 }
 
 pub const SIZEOF_VA_SLICE_PARAM_VP9: usize = 316;
+
+// ---------------------------------------------------------------------------
+// HEVC & AV1 Decode Structs
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VAPictureHEVC {
+    pub picture_id: VASurfaceID,
+    pub pic_order_cnt: i32,
+    pub flags: u32,
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VAPictureParameterBufferHEVC {
+    pub CurrPic: VAPictureHEVC,
+    pub ReferenceFrames: [VAPictureHEVC; 15],
+    pub pic_width_in_luma_samples: u16,
+    pub pic_height_in_luma_samples: u16,
+    pub pic_fields: u32,
+    pub sps_max_dec_pic_buffering_minus1: u8,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub pcm_sample_bit_depth_luma_minus1: u8,
+    pub pcm_sample_bit_depth_chroma_minus1: u8,
+    pub log2_min_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_luma_coding_block_size: u8,
+    pub log2_min_transform_block_size_minus2: u8,
+    pub log2_diff_max_min_transform_block_size: u8,
+    pub log2_min_pcm_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_pcm_luma_coding_block_size: u8,
+    pub max_transform_hierarchy_depth_intra: u8,
+    pub max_transform_hierarchy_depth_inter: u8,
+    pub init_qp_minus26: i8,
+    pub diff_cu_qp_delta_depth: u8,
+    pub pps_cb_qp_offset: i8,
+    pub pps_cr_qp_offset: i8,
+    pub log2_parallel_merge_level_minus2: u8,
+    pub num_tile_columns_minus1: u8,
+    pub num_tile_rows_minus1: u8,
+    pub column_width_minus1: [u16; 19],
+    pub row_height_minus1: [u16; 21],
+    pub slice_parsing_fields: u32,
+    pub log2_max_pic_order_cnt_lsb_minus4: u8,
+    pub num_short_term_ref_pic_sets: u8,
+    pub num_long_term_ref_pic_sps: u8,
+    pub num_ref_idx_l0_default_active_minus1: u8,
+    pub num_ref_idx_l1_default_active_minus1: u8,
+    pub pps_beta_offset_div2: i8,
+    pub pps_tc_offset_div2: i8,
+    pub num_extra_slice_header_bits: u8,
+    pub st_rps_bits: u32,
+    pub va_reserved: [u32; VA_PADDING_MEDIUM],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VASliceParameterBufferHEVCPrefix {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+}
+
+pub const SIZEOF_VA_SLICE_PARAM_HEVC: usize = 264;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VASliceParameterBufferAV1Prefix {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+}
+
+pub const SIZEOF_VA_SLICE_PARAM_AV1: usize = 40;
 
 // ---------------------------------------------------------------------------
 // VADriverVTable & VADriverContext
@@ -961,6 +1040,12 @@ mod tests {
         assert_eq!(size_of::<VAEncSequenceParameterBufferH264>(), 1132);
         assert_eq!(size_of::<VAEncPictureParameterBufferH264>(), 648);
         assert_eq!(size_of::<VADecPictureParameterBufferVP9>(), 92);
+        assert_eq!(size_of::<VAPictureHEVC>(), 28);
+        assert_eq!(size_of::<VAPictureParameterBufferHEVC>(), 604);
+        assert_eq!(offset_of!(VAPictureParameterBufferHEVC, pic_width_in_luma_samples), 448);
+        assert_eq!(offset_of!(VAPictureParameterBufferHEVC, pic_fields), 452);
+        assert_eq!(offset_of!(VAPictureParameterBufferHEVC, init_qp_minus26), 469);
+        assert_eq!(offset_of!(VAPictureParameterBufferHEVC, slice_parsing_fields), 556);
         assert_eq!(size_of::<VADRMPRIMESurfaceDescriptor>(), 312);
         assert_eq!(size_of::<drm_state>(), 40);
     }

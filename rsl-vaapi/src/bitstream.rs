@@ -2,8 +2,8 @@
 //! Bitstream synthesis and Access Unit assembly for VA-API H.264 and VP9 decode.
 
 use crate::va_abi::{
-    VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN, VAProfile,
-    VAPictureParameterBufferH264,
+    VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN,
+    VA_PROFILE_HEVC_MAIN10, VAPictureParameterBufferH264, VAPictureParameterBufferHEVC, VAProfile,
 };
 
 /// MSB-first bit writer for H.264 RBSP NAL units.
@@ -281,6 +281,242 @@ pub fn extract_vp9_frame(slice_data: &[u8], offset: u32, size: u32) -> Option<Ve
         return None;
     }
     Some(slice_data[start..end].to_vec())
+}
+
+/// Wrap an HEVC RBSP payload in an Annex-B NAL unit (`00 00 00 01 <2-byte HEVC NAL header> <escaped rbsp>`).
+#[must_use]
+pub fn wrap_hevc_annex_b_nalu(nal_unit_type: u8, rbsp: &[u8]) -> Vec<u8> {
+    let hdr0 = (nal_unit_type & 0x3F) << 1;
+    let hdr1 = 0x01; // nuh_layer_id = 0, nuh_temporal_id_plus1 = 1
+    let mut out = Vec::with_capacity(rbsp.len() + 10);
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, hdr0, hdr1]);
+    let mut zero_run = 0u32;
+    for &b in rbsp {
+        if zero_run >= 2 && b <= 0x03 {
+            out.push(0x03);
+            zero_run = 0;
+        }
+        out.push(b);
+        if b == 0x00 {
+            zero_run += 1;
+        } else {
+            zero_run = 0;
+        }
+    }
+    out
+}
+
+fn write_hevc_profile_tier_level(w: &mut BitWriter, profile_idc: u64) {
+    w.write_bits(0, 2); // general_profile_space
+    w.write_bit(false); // general_tier_flag
+    w.write_bits(profile_idc, 5); // 1=Main, 2=Main10
+    let compat_bit = 1u64 << (31 - profile_idc.min(31));
+    w.write_bits(compat_bit, 32); // general_profile_compatibility_flag[32]
+    w.write_bit(true); // general_progressive_source_flag
+    w.write_bit(false); // general_interlaced_source_flag
+    w.write_bit(false); // general_non_packed_constraint_flag
+    w.write_bit(true); // general_frame_only_constraint_flag
+    w.write_bits(0, 44); // general_reserved_zero_44bits
+    w.write_bits(153, 8); // general_level_idc = 5.1 (153 = 5.1 * 30)
+}
+
+/// Synthesize an HEVC Annex-B VPS NAL unit (NAL type 32).
+#[must_use]
+pub fn synthesize_hevc_vps(profile: VAProfile, pic: &VAPictureParameterBufferHEVC) -> Vec<u8> {
+    let profile_idc = if profile == VA_PROFILE_HEVC_MAIN10 || pic.bit_depth_luma_minus8 > 0 {
+        2
+    } else {
+        1
+    };
+    let mut w = BitWriter::new();
+    w.write_bits(0, 4); // vps_video_parameter_set_id = 0
+    w.write_bits(3, 2); // vps_base_layer_internal/available flags
+    w.write_bits(0, 6); // vps_max_layers_minus1
+    w.write_bits(0, 3); // vps_max_sub_layers_minus1
+    w.write_bit(true); // vps_temporal_id_nesting_flag
+    w.write_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
+    write_hevc_profile_tier_level(&mut w, profile_idc);
+    w.write_bit(false); // vps_sub_layer_ordering_info_present_flag
+    w.write_ue(u32::from(pic.sps_max_dec_pic_buffering_minus1));
+    w.write_ue(0); // vps_max_num_reorder_pics
+    w.write_ue(0); // vps_max_latency_increase_plus1
+    w.write_bits(0, 6); // vps_max_layer_id
+    w.write_ue(0); // vps_num_layer_sets_minus1
+    w.write_bit(false); // vps_timing_info_present_flag
+    w.write_bit(false); // vps_extension_flag
+    wrap_hevc_annex_b_nalu(32, &w.finish_rbsp())
+}
+
+/// Synthesize an HEVC Annex-B SPS NAL unit (NAL type 33).
+#[must_use]
+pub fn synthesize_hevc_sps(profile: VAProfile, pic: &VAPictureParameterBufferHEVC) -> Vec<u8> {
+    let pf = pic.pic_fields;
+    let spf = pic.slice_parsing_fields;
+    let chroma_format_idc = pf & 0x3;
+    let separate_colour_plane_flag = ((pf >> 2) & 1) != 0;
+    let pcm_enabled_flag = ((pf >> 3) & 1) != 0;
+    let scaling_list_enabled_flag = ((pf >> 4) & 1) != 0;
+    let amp_enabled_flag = ((pf >> 6) & 1) != 0;
+    let strong_intra_smoothing_enabled_flag = ((pf >> 7) & 1) != 0;
+    let pcm_loop_filter_disabled_flag = ((pf >> 18) & 1) != 0;
+    let long_term_ref_pics_present_flag = ((spf >> 1) & 1) != 0;
+    let sps_temporal_mvp_enabled_flag = ((spf >> 2) & 1) != 0;
+    let sao_enabled_flag = ((spf >> 7) & 1) != 0;
+
+    let profile_idc = if profile == VA_PROFILE_HEVC_MAIN10 || pic.bit_depth_luma_minus8 > 0 {
+        2
+    } else {
+        1
+    };
+
+    let mut w = BitWriter::new();
+    w.write_bits(0, 4); // sps_video_parameter_set_id
+    w.write_bits(0, 3); // sps_max_sub_layers_minus1
+    w.write_bit(true); // sps_temporal_id_nesting_flag
+    write_hevc_profile_tier_level(&mut w, profile_idc);
+    w.write_ue(0); // sps_seq_parameter_set_id
+    w.write_ue(chroma_format_idc);
+    if chroma_format_idc == 3 {
+        w.write_bit(separate_colour_plane_flag);
+    }
+    w.write_ue(u32::from(pic.pic_width_in_luma_samples));
+    w.write_ue(u32::from(pic.pic_height_in_luma_samples));
+    w.write_bit(false); // conformance_window_flag
+    w.write_ue(u32::from(pic.bit_depth_luma_minus8));
+    w.write_ue(u32::from(pic.bit_depth_chroma_minus8));
+    w.write_ue(u32::from(pic.log2_max_pic_order_cnt_lsb_minus4));
+    w.write_bit(false); // sps_sub_layer_ordering_info_present_flag
+    w.write_ue(u32::from(pic.sps_max_dec_pic_buffering_minus1));
+    w.write_ue(0); // sps_max_num_reorder_pics
+    w.write_ue(0); // sps_max_latency_increase_plus1
+    w.write_ue(u32::from(pic.log2_min_luma_coding_block_size_minus3));
+    w.write_ue(u32::from(pic.log2_diff_max_min_luma_coding_block_size));
+    w.write_ue(u32::from(pic.log2_min_transform_block_size_minus2));
+    w.write_ue(u32::from(pic.log2_diff_max_min_transform_block_size));
+    w.write_ue(u32::from(pic.max_transform_hierarchy_depth_inter));
+    w.write_ue(u32::from(pic.max_transform_hierarchy_depth_intra));
+    w.write_bit(scaling_list_enabled_flag);
+    if scaling_list_enabled_flag {
+        w.write_bit(false); // sps_scaling_list_data_present_flag
+    }
+    w.write_bit(amp_enabled_flag);
+    w.write_bit(sao_enabled_flag);
+    w.write_bit(pcm_enabled_flag);
+    if pcm_enabled_flag {
+        w.write_bits(u64::from(pic.pcm_sample_bit_depth_luma_minus1), 4);
+        w.write_bits(u64::from(pic.pcm_sample_bit_depth_chroma_minus1), 4);
+        w.write_ue(u32::from(pic.log2_min_pcm_luma_coding_block_size_minus3));
+        w.write_ue(u32::from(pic.log2_diff_max_min_pcm_luma_coding_block_size));
+        w.write_bit(pcm_loop_filter_disabled_flag);
+    }
+    w.write_ue(0); // num_short_term_ref_pic_sets (slices carry inline RPS when needed)
+    w.write_bit(long_term_ref_pics_present_flag);
+    if long_term_ref_pics_present_flag {
+        w.write_ue(0); // num_long_term_ref_pics_sps
+    }
+    w.write_bit(sps_temporal_mvp_enabled_flag);
+    w.write_bit(strong_intra_smoothing_enabled_flag);
+    w.write_bit(false); // vui_parameters_present_flag
+    w.write_bit(false); // sps_extension_present_flag
+    wrap_hevc_annex_b_nalu(33, &w.finish_rbsp())
+}
+
+/// Synthesize an HEVC Annex-B PPS NAL unit (NAL type 34).
+#[must_use]
+pub fn synthesize_hevc_pps(pic: &VAPictureParameterBufferHEVC) -> Vec<u8> {
+    let pf = pic.pic_fields;
+    let spf = pic.slice_parsing_fields;
+    let transform_skip_enabled_flag = ((pf >> 5) & 1) != 0;
+    let sign_data_hiding_enabled_flag = ((pf >> 8) & 1) != 0;
+    let constrained_intra_pred_flag = ((pf >> 9) & 1) != 0;
+    let cu_qp_delta_enabled_flag = ((pf >> 10) & 1) != 0;
+    let weighted_pred_flag = ((pf >> 11) & 1) != 0;
+    let weighted_bipred_flag = ((pf >> 12) & 1) != 0;
+    let transquant_bypass_enabled_flag = ((pf >> 13) & 1) != 0;
+    let tiles_enabled_flag = ((pf >> 14) & 1) != 0;
+    let entropy_coding_sync_enabled_flag = ((pf >> 15) & 1) != 0;
+    let pps_loop_filter_across_slices_enabled_flag = ((pf >> 16) & 1) != 0;
+    let loop_filter_across_tiles_enabled_flag = ((pf >> 17) & 1) != 0;
+
+    let lists_modification_present_flag = (spf & 1) != 0;
+    let cabac_init_present_flag = ((spf >> 3) & 1) != 0;
+    let output_flag_present_flag = ((spf >> 4) & 1) != 0;
+    let dependent_slice_segments_enabled_flag = ((spf >> 5) & 1) != 0;
+    let pps_slice_chroma_qp_offsets_present_flag = ((spf >> 6) & 1) != 0;
+    let deblocking_filter_override_enabled_flag = ((spf >> 8) & 1) != 0;
+    let pps_disable_deblocking_filter_flag = ((spf >> 9) & 1) != 0;
+    let slice_segment_header_extension_present_flag = ((spf >> 10) & 1) != 0;
+
+    let mut w = BitWriter::new();
+    w.write_ue(0); // pps_pic_parameter_set_id
+    w.write_ue(0); // pps_seq_parameter_set_id
+    w.write_bit(dependent_slice_segments_enabled_flag);
+    w.write_bit(output_flag_present_flag);
+    w.write_bits(u64::from(pic.num_extra_slice_header_bits), 3);
+    w.write_bit(sign_data_hiding_enabled_flag);
+    w.write_bit(cabac_init_present_flag);
+    w.write_ue(u32::from(pic.num_ref_idx_l0_default_active_minus1));
+    w.write_ue(u32::from(pic.num_ref_idx_l1_default_active_minus1));
+    w.write_se(i32::from(pic.init_qp_minus26));
+    w.write_bit(constrained_intra_pred_flag);
+    w.write_bit(transform_skip_enabled_flag);
+    w.write_bit(cu_qp_delta_enabled_flag);
+    if cu_qp_delta_enabled_flag {
+        w.write_ue(u32::from(pic.diff_cu_qp_delta_depth));
+    }
+    w.write_se(i32::from(pic.pps_cb_qp_offset));
+    w.write_se(i32::from(pic.pps_cr_qp_offset));
+    w.write_bit(pps_slice_chroma_qp_offsets_present_flag);
+    w.write_bit(weighted_pred_flag);
+    w.write_bit(weighted_bipred_flag);
+    w.write_bit(transquant_bypass_enabled_flag);
+    w.write_bit(tiles_enabled_flag);
+    w.write_bit(entropy_coding_sync_enabled_flag);
+    if tiles_enabled_flag {
+        w.write_ue(u32::from(pic.num_tile_columns_minus1));
+        w.write_ue(u32::from(pic.num_tile_rows_minus1));
+        w.write_bit(true); // uniform_spacing_flag
+        w.write_bit(loop_filter_across_tiles_enabled_flag);
+    }
+    w.write_bit(pps_loop_filter_across_slices_enabled_flag);
+    let deblock_ctrl = deblocking_filter_override_enabled_flag
+        || pps_disable_deblocking_filter_flag
+        || pic.pps_beta_offset_div2 != 0
+        || pic.pps_tc_offset_div2 != 0;
+    w.write_bit(deblock_ctrl);
+    if deblock_ctrl {
+        w.write_bit(deblocking_filter_override_enabled_flag);
+        w.write_bit(pps_disable_deblocking_filter_flag);
+        if !pps_disable_deblocking_filter_flag {
+            w.write_se(i32::from(pic.pps_beta_offset_div2));
+            w.write_se(i32::from(pic.pps_tc_offset_div2));
+        }
+    }
+    w.write_bit(false); // pps_scaling_list_data_present_flag
+    w.write_bit(lists_modification_present_flag);
+    w.write_ue(u32::from(pic.log2_parallel_merge_level_minus2));
+    w.write_bit(slice_segment_header_extension_present_flag);
+    w.write_bit(false); // pps_extension_present_flag
+    wrap_hevc_annex_b_nalu(34, &w.finish_rbsp())
+}
+
+/// Extract an AV1 raw OBU payload from `VASliceDataBufferType` slice ranges.
+#[must_use]
+pub fn extract_av1_obus(slice_data: &[u8], slices: &[(u32, u32)]) -> Vec<u8> {
+    if slices.is_empty() {
+        return slice_data.to_vec();
+    }
+    let mut out = Vec::with_capacity(slice_data.len());
+    for &(offset, size) in slices {
+        let start = offset as usize;
+        if let Some(end) = start.checked_add(size as usize)
+            && end <= slice_data.len()
+            && size > 0
+        {
+            out.extend_from_slice(&slice_data[start..end]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

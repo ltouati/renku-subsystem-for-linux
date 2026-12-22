@@ -3,13 +3,13 @@
 //! and forwarding guest VA-API/codec requests into `renku-venus` (`libvenus_transport.so`)
 //! over zero-copy BAR4 SHM blobs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -21,6 +21,102 @@ use rsl_proto::video_codec::{
 };
 
 const MAX_CODEC_CLIENTS: usize = 8;
+/// High-bit namespace distinguishing host-minted zero-readback video scanout tokens
+/// from `virtio-gpu` 3D resource IDs in `GuiGuestMsg::WindowFrameDmabuf`.
+pub const VIDEO_SCANOUT_TOKEN_FLAG: u32 = 0x8000_0000;
+const MAX_SCANOUT_TOKENS: usize = 256;
+
+/// Host-side metadata for a zero-readback decoded video frame minted by `VideoCodecBridge`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostScanoutEntry {
+    pub venus_scanout_token: u32,
+    pub width: u32,
+    pub height: u32,
+    pub out_pixfmt: u32,
+    pub session_id: u32,
+}
+
+#[derive(Default)]
+struct ScanoutRegistryInner {
+    next_seq: u32,
+    entries: HashMap<u32, HostScanoutEntry>,
+    order: VecDeque<u32>,
+}
+
+/// Thread-safe registry mapping opaque guest-visible tokens (`VIDEO_SCANOUT_TOKEN_FLAG | seq`)
+/// to host `renku-venus` KMS scanout tokens. Shared between `VideoCodecBridge` and `GuiSession`
+/// so decoded video frames can be presented zero-readback while preventing guest token forgery.
+#[derive(Default)]
+pub struct VideoScanoutRegistry {
+    inner: Mutex<ScanoutRegistryInner>,
+}
+
+impl VideoScanoutRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mint(
+        &self,
+        session_id: u32,
+        venus_scanout_token: u32,
+        width: u32,
+        height: u32,
+        out_pixfmt: u32,
+    ) -> u32 {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        guard.next_seq = guard.next_seq.wrapping_add(1) & 0x7FFF_FFFF;
+        if guard.next_seq == 0 {
+            guard.next_seq = 1;
+        }
+        let guest_token = VIDEO_SCANOUT_TOKEN_FLAG | guard.next_seq;
+        while guard.entries.len() >= MAX_SCANOUT_TOKENS {
+            if let Some(old) = guard.order.pop_front() {
+                guard.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+        guard.entries.insert(
+            guest_token,
+            HostScanoutEntry {
+                venus_scanout_token,
+                width,
+                height,
+                out_pixfmt,
+                session_id,
+            },
+        );
+        guard.order.push_back(guest_token);
+        guest_token
+    }
+
+    #[must_use]
+    pub fn lookup(&self, guest_token: u32) -> Option<HostScanoutEntry> {
+        if (guest_token & VIDEO_SCANOUT_TOKEN_FLAG) == 0 {
+            return None;
+        }
+        let guard = self.inner.lock().ok()?;
+        guard.entries.get(&guest_token).copied()
+    }
+
+    pub fn remove_session(&self, session_id: u32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.retain(|_, v| v.session_id != session_id);
+            let live = &guard.entries;
+            let mut new_order = VecDeque::with_capacity(live.len());
+            for tok in guard.order.iter().copied() {
+                if live.contains_key(&tok) {
+                    new_order.push_back(tok);
+                }
+            }
+            guard.order = new_order;
+        }
+    }
+}
 /// Disconnect stalled/idle video codec clients after 12 consecutive 5s read timeouts (60s)
 /// so they cannot permanently starve `MAX_CODEC_CLIENTS` slots.
 const MAX_IDLE_READ_TIMEOUTS: u32 = 12;
@@ -680,8 +776,13 @@ impl VideoCodecBackend for VenusVideoCodecBackend {
             &mut self.next_blob_id,
             out_needed,
         )?;
-        // Never allow untrusted guest to request raw host KMS scanout export directly here.
-        let safe_flags = flags & !DECODE_FLAG_EXPORT_SCANOUT;
+        // Only allow known decode flags (FLUSH, RESET, EXPORT_SCANOUT).
+        // `VideoCodecBridge` strips `DECODE_FLAG_EXPORT_SCANOUT` unless a `VideoScanoutRegistry`
+        // is active, and translates any returned raw host token into an opaque guest token.
+        let safe_flags = flags
+            & (rsl_proto::video_codec::DECODE_FLAG_FLUSH
+                | rsl_proto::video_codec::DECODE_FLAG_RESET
+                | DECODE_FLAG_EXPORT_SCANOUT);
         let cmd = VenusCmdVideoDecode {
             session_id,
             flags: safe_flags,
@@ -697,7 +798,13 @@ impl VideoCodecBackend for VenusVideoCodecBackend {
         if rc != 0 {
             return Err(rc);
         }
-        let pixels = if rsp.decode_status == DECODE_STATUS_FRAME_READY {
+        let zero_copy_exported = (safe_flags & DECODE_FLAG_EXPORT_SCANOUT) != 0
+            && rsp.decode_status == DECODE_STATUS_FRAME_READY
+            && rsp.scanout_token != 0;
+        let pixels = if zero_copy_exported {
+            // Zero-readback: frame remains in host GPU VRAM referenced by `rsp.scanout_token`.
+            Vec::new()
+        } else if rsp.decode_status == DECODE_STATUS_FRAME_READY {
             if !validate_decoded_frame(&rsp, out_blob.size as usize) {
                 return Err(-71);
             }
@@ -862,6 +969,14 @@ pub struct VideoCodecBridge {
 
 impl VideoCodecBridge {
     pub fn start(socket_path: PathBuf, factory: CodecBackendFactory) -> io::Result<Self> {
+        Self::start_with_scanouts(socket_path, factory, None)
+    }
+
+    pub fn start_with_scanouts(
+        socket_path: PathBuf,
+        factory: CodecBackendFactory,
+        scanouts: Option<Arc<VideoScanoutRegistry>>,
+    ) -> io::Result<Self> {
         let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
         listener.set_nonblocking(true)?;
 
@@ -890,10 +1005,11 @@ impl VideoCodecBridge {
                             let fac = Arc::clone(&factory);
                             let stop_w = Arc::clone(&stop_c);
                             let count = Arc::clone(&active_clients);
+                            let sc = scanouts.clone();
                             if thread::Builder::new()
                                 .name("rsl-vcodec-cli".into())
                                 .spawn(move || {
-                                    Self::handle_client(stream, &*fac, &stop_w);
+                                    Self::handle_client(stream, &*fac, &stop_w, sc.as_deref());
                                     count.fetch_sub(1, Ordering::AcqRel);
                                 })
                                 .is_err()
@@ -920,6 +1036,7 @@ impl VideoCodecBridge {
         mut stream: UnixStream,
         factory: &(dyn Fn() -> Result<Box<dyn VideoCodecBackend>, String> + Send + Sync),
         stop: &AtomicBool,
+        scanouts: Option<&VideoScanoutRegistry>,
     ) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -965,7 +1082,12 @@ impl VideoCodecBridge {
 
             let reply = match msg {
                 VideoCodecMsg::QueryCaps => match backend.query_caps() {
-                    Ok(caps) => VideoCodecMsg::CapsRsp(caps),
+                    Ok(mut caps) => {
+                        if scanouts.is_some() && caps.hw_decode_backend != 0 {
+                            caps.decode_flags |= DECODE_FLAG_EXPORT_SCANOUT;
+                        }
+                        VideoCodecMsg::CapsRsp(caps)
+                    }
                     Err(code) => VideoCodecMsg::Error {
                         code,
                         message: format!("query_caps failed ({code})"),
@@ -1020,7 +1142,51 @@ impl VideoCodecBridge {
                             message: "unknown decode session".into(),
                         }
                     } else {
-                        match backend.decode_packet(session_id, flags, pts, out_pixfmt, &data) {
+                        let effective_flags = if scanouts.is_some() {
+                            flags
+                        } else {
+                            flags & !DECODE_FLAG_EXPORT_SCANOUT
+                        };
+                        match backend.decode_packet(
+                            session_id,
+                            effective_flags,
+                            pts,
+                            out_pixfmt,
+                            &data,
+                        ) {
+                            Ok(VideoCodecMsg::DecodedFrame {
+                                status,
+                                width,
+                                height,
+                                stride,
+                                uv_offset,
+                                uv_stride,
+                                out_pixfmt,
+                                scanout_token,
+                                pts,
+                                interlaced,
+                                pixels,
+                            }) => {
+                                let guest_token = match (scanouts, scanout_token) {
+                                    (Some(reg), raw_tok) if raw_tok != 0 => {
+                                        reg.mint(session_id, raw_tok, width, height, out_pixfmt)
+                                    }
+                                    _ => 0,
+                                };
+                                VideoCodecMsg::DecodedFrame {
+                                    status,
+                                    width,
+                                    height,
+                                    stride,
+                                    uv_offset,
+                                    uv_stride,
+                                    out_pixfmt,
+                                    scanout_token: guest_token,
+                                    pts,
+                                    interlaced,
+                                    pixels,
+                                }
+                            }
                             Ok(rsp) => rsp,
                             Err(code) => VideoCodecMsg::Error {
                                 code,
@@ -1031,6 +1197,9 @@ impl VideoCodecBridge {
                 }
                 VideoCodecMsg::DecodeDestroy { session_id } => {
                     if dec_sessions.remove(&session_id) {
+                        if let Some(reg) = scanouts {
+                            reg.remove_session(session_id);
+                        }
                         match backend.decode_destroy(session_id) {
                             Ok(()) => VideoCodecMsg::Ok,
                             Err(code) => VideoCodecMsg::Error {
@@ -1144,6 +1313,9 @@ impl VideoCodecBridge {
 
         // Reclaim any sessions leaked by an abrupt guest disconnect.
         for sid in dec_sessions {
+            if let Some(reg) = scanouts {
+                reg.remove_session(sid);
+            }
             let _ = backend.decode_destroy(sid);
         }
         for sid in enc_sessions {
@@ -1416,5 +1588,24 @@ mod tests {
         assert!(validate_decoded_frame(&bgra, 16384));
         bgra.stride = 64 * 4 - 4;
         assert!(!validate_decoded_frame(&bgra, 16384));
+    }
+
+    #[test]
+    fn test_video_scanout_registry_mint_lookup_and_session_cleanup() {
+        let reg = VideoScanoutRegistry::new();
+        let tok1 = reg.mint(10, 0x1234, 1920, 1080, PIXFMT_NV12);
+        let tok2 = reg.mint(10, 0x5678, 1280, 720, PIXFMT_BGRA32);
+        let tok3 = reg.mint(20, 0x9ABC, 3840, 2160, PIXFMT_NV12);
+        assert_ne!(tok1 & VIDEO_SCANOUT_TOKEN_FLAG, 0);
+        assert_ne!(tok1, tok2);
+        assert_eq!(reg.lookup(tok1).unwrap().venus_scanout_token, 0x1234);
+        assert_eq!(reg.lookup(tok2).unwrap().width, 1280);
+        assert!(reg.lookup(0x1234).is_none());
+        assert!(reg.lookup(VIDEO_SCANOUT_TOKEN_FLAG | 99_999).is_none());
+
+        reg.remove_session(10);
+        assert!(reg.lookup(tok1).is_none());
+        assert!(reg.lookup(tok2).is_none());
+        assert_eq!(reg.lookup(tok3).unwrap().venus_scanout_token, 0x9ABC);
     }
 }

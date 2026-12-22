@@ -110,6 +110,9 @@ const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241; // 'AB24'
 const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258; // 'XB24'
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const DRM_FORMAT_MOD_RSL_SCANOUT_BASE: u64 = 0xFF00_0000_0000_0000;
+const DRM_FORMAT_MOD_RSL_SCANOUT_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+const VIDEO_SCANOUT_TOKEN_FLAG: u32 = 0x8000_0000;
 const ZWP_LINUX_BUFFER_PARAMS_FLAGS_Y_INVERT: u32 = 1;
 const MAX_DMABUF_BUFFERS: usize = 256;
 const MAX_DMABUF_PARAMS: usize = 64;
@@ -1293,6 +1296,30 @@ struct DmabufBacking {
 }
 
 impl DmabufBacking {
+    /// Zero-readback video underlay backing carrying a host-minted scanout token
+    /// (`0x8000_0000 | seq`) validated by `rsl-gui`'s `VideoScanoutRegistry`.
+    fn from_video_scanout_token(
+        dmabuf_fd: OwnedFd,
+        guest_token: u32,
+        format: u32,
+        flags: u32,
+    ) -> Self {
+        Self {
+            drm_fd: None,
+            _dmabuf_fd: dmabuf_fd,
+            bo_handle: 0,
+            virtgpu_res_id: guest_token,
+            drm_format: format,
+            dmabuf_flags: flags,
+            is_virtgpu: false,
+            ptr: std::ptr::null_mut(),
+            map_len: 0,
+            y_invert: (flags & ZWP_LINUX_BUFFER_PARAMS_FLAGS_Y_INVERT) != 0,
+            swap_rb: matches!(format, DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888),
+            opaque: matches!(format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_XBGR8888),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn import(
         drm_fd: Option<Arc<OwnedFd>>,
@@ -4074,13 +4101,22 @@ impl WaylandClient {
                 "zwp_linux_buffer_params_v1 missing plane 0",
             ));
         };
+        let video_scanout_token = if (plane0.modifier & DRM_FORMAT_MOD_RSL_SCANOUT_MASK)
+            == DRM_FORMAT_MOD_RSL_SCANOUT_BASE
+            && ((plane0.modifier as u32) & VIDEO_SCANOUT_TOKEN_FLAG) != 0
+        {
+            Some(plane0.modifier as u32)
+        } else {
+            None
+        };
         if width <= 0
             || height <= 0
             || width as u32 > MAX_GUI_DIM
             || height as u32 > MAX_GUI_DIM
             || !DMABUF_SUPPORTED_FORMATS.contains(&format)
             || (plane0.modifier != DRM_FORMAT_MOD_LINEAR
-                && plane0.modifier != DRM_FORMAT_MOD_INVALID)
+                && plane0.modifier != DRM_FORMAT_MOD_INVALID
+                && video_scanout_token.is_none())
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -4098,16 +4134,20 @@ impl WaylandClient {
         }
 
         let allow_zero_copy = self.bridge.host_supports_dmabuf();
-        let backing = DmabufBacking::import(
-            self.drm_render_fd.clone(),
-            plane0.fd,
-            plane0.offset as usize,
-            plane0.stride as usize,
-            height as usize,
-            format,
-            flags,
-            allow_zero_copy,
-        )?;
+        let backing = if let Some(tok) = video_scanout_token.filter(|_| allow_zero_copy) {
+            DmabufBacking::from_video_scanout_token(plane0.fd, tok, format, flags)
+        } else {
+            DmabufBacking::import(
+                self.drm_render_fd.clone(),
+                plane0.fd,
+                plane0.offset as usize,
+                plane0.stride as usize,
+                height as usize,
+                format,
+                flags,
+                allow_zero_copy,
+            )?
+        };
         let wl_fmt = if matches!(format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_XBGR8888) {
             WL_SHM_FORMAT_XRGB8888
         } else {

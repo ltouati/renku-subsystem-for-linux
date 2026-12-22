@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::video_codec::VideoScanoutRegistry;
+
 const MAX_OPEN_WINDOWS: usize = 64;
 const MAX_SHM_COPY_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_VENUS_SCANOUT_SOCK: &str = "/tmp/rsl-venus-scanout.sock";
@@ -450,6 +452,7 @@ pub struct GuiSession {
     close_sent: Mutex<HashSet<u32>>,
     server_thread: Mutex<Option<JoinHandle<()>>>,
     scanout_sock_override: Option<PathBuf>,
+    video_scanouts: Option<Arc<VideoScanoutRegistry>>,
 }
 
 impl GuiSession {
@@ -459,15 +462,37 @@ impl GuiSession {
         shm: ShmAttachment,
         backend: Arc<dyn GuiBackend>,
     ) -> Arc<Self> {
-        Self::new_with_scanout_sock(endpoint, shm, backend, None)
+        Self::new_with_options(endpoint, shm, backend, None, None)
     }
 
+    #[must_use]
+    pub fn new_with_video_scanouts(
+        endpoint: ListenEndpoint,
+        shm: ShmAttachment,
+        backend: Arc<dyn GuiBackend>,
+        video_scanouts: Arc<VideoScanoutRegistry>,
+    ) -> Arc<Self> {
+        Self::new_with_options(endpoint, shm, backend, None, Some(video_scanouts))
+    }
+
+    #[cfg(test)]
     #[must_use]
     fn new_with_scanout_sock(
         endpoint: ListenEndpoint,
         shm: ShmAttachment,
         backend: Arc<dyn GuiBackend>,
         scanout_sock_override: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Self::new_with_options(endpoint, shm, backend, scanout_sock_override, None)
+    }
+
+    #[must_use]
+    fn new_with_options(
+        endpoint: ListenEndpoint,
+        shm: ShmAttachment,
+        backend: Arc<dyn GuiBackend>,
+        scanout_sock_override: Option<PathBuf>,
+        video_scanouts: Option<Arc<VideoScanoutRegistry>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
@@ -487,6 +512,7 @@ impl GuiSession {
             close_sent: Mutex::new(HashSet::new()),
             server_thread: Mutex::new(None),
             scanout_sock_override,
+            video_scanouts,
         })
     }
 
@@ -596,13 +622,11 @@ impl GuiSession {
         });
 
         let dmabuf_env = std::env::var("RENKU_RSL_DMABUF").ok();
+        let dmabuf_disabled = dmabuf_env.as_deref() == Some("0");
         let dmabuf_force = dmabuf_env.as_deref() == Some("force");
-        let dmabuf_opt_in = self.scanout_sock_override.is_some()
-            || dmabuf_env.as_deref() == Some("1")
-            || dmabuf_force;
         let mut scanout_client =
             VenusScanoutClient::new(self.scanout_sock_override.clone(), dmabuf_force);
-        let dmabuf_enabled = dmabuf_opt_in
+        let dmabuf_enabled = !dmabuf_disabled
             && self.backend.supports_3d_overlay()
             && scanout_client.is_available();
         if dmabuf_enabled {
@@ -752,7 +776,19 @@ impl GuiSession {
                     } else {
                         0u32
                     };
-                    if let Some(tok) = scanout_client.resolve_scanout_token(
+                    if let Some(entry) = self
+                        .video_scanouts
+                        .as_ref()
+                        .and_then(|reg| reg.lookup(res_id))
+                    {
+                        let _ = self.backend.set_window_3d_overlay(
+                            window_id,
+                            entry.venus_scanout_token,
+                            entry.width,
+                            entry.height,
+                            overlay_flags,
+                        );
+                    } else if let Some(tok) = scanout_client.resolve_scanout_token(
                         res_id, buf_width, buf_height, stride, drm_format,
                     ) {
                         let _ = self.backend.set_window_3d_overlay(
@@ -1447,6 +1483,97 @@ mod tests {
         let _ = scanout_thread.join();
         let _ = std::fs::remove_file(&gui_sock);
         let _ = std::fs::remove_file(&scanout_sock);
+    }
+
+    #[test]
+    fn test_session_zero_readback_video_scanout_token_overlay_and_forgery_rejection() {
+        let dir = std::env::temp_dir();
+        let gui_sock = dir.join(format!("rsl-gui-vscan-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&gui_sock);
+
+        let reg = Arc::new(VideoScanoutRegistry::new());
+        let minted = reg.mint(1, 0xBEEF, 1920, 1080, 1);
+
+        let mock = Arc::new(MockBackend {
+            enable_3d_overlay: true,
+            ..Default::default()
+        });
+        let session = GuiSession::new_with_video_scanouts(
+            ListenEndpoint::Unix(gui_sock.clone()),
+            ShmAttachment::new(None),
+            Arc::clone(&mock) as Arc<dyn GuiBackend>,
+            Arc::clone(&reg),
+        );
+        session.on_ready(1920, 1080);
+
+        let mut client = loop {
+            match UnixStream::connect(&gui_sock) {
+                Ok(s) => break s,
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::Hello {
+                version: GUI_PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        let _ = read_gui_host_msg(&mut client).unwrap(); // HelloAck
+        let _ = read_gui_host_msg(&mut client).unwrap(); // FrameAck(0)
+
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowCreate {
+                window_id: 9,
+                width: 1920,
+                height: 1080,
+                title: "Video".into(),
+                app_id: "video".into(),
+            },
+        )
+        .unwrap();
+        // Valid host-minted token presents directly to set_window_3d_overlay with raw Venus token 0xBEEF
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowFrameDmabuf {
+                window_id: 9,
+                res_id: minted,
+                buf_width: 1920,
+                buf_height: 1080,
+                stride: 7680,
+                drm_format: 0x3432_5258,
+                flags: 0,
+                seq: 1,
+            },
+        )
+        .unwrap();
+        let _ = read_gui_host_msg(&mut client).unwrap();
+        // Forged high-bit token is ignored (never reaches set_window_3d_overlay)
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowFrameDmabuf {
+                window_id: 9,
+                res_id: minted ^ 0x1234,
+                buf_width: 1920,
+                buf_height: 1080,
+                stride: 7680,
+                drm_format: 0x3432_5258,
+                flags: 0,
+                seq: 2,
+            },
+        )
+        .unwrap();
+        let _ = read_gui_host_msg(&mut client).unwrap();
+
+        assert_eq!(
+            mock.overlays.lock().unwrap().as_slice(),
+            &[(9, 0xBEEF, 1920, 1080, 0)]
+        );
+
+        drop(client);
+        session.stop();
+        let _ = std::fs::remove_file(&gui_sock);
     }
 
     #[test]

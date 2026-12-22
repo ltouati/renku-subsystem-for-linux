@@ -539,10 +539,12 @@ fn run_platform(cli: CliArgs) {
         })
         .ok();
 
-    let session = GuiSession::new(
+    let video_scanouts = Arc::new(rsl_gui::video_codec::VideoScanoutRegistry::new());
+    let session = GuiSession::new_with_video_scanouts(
         cli.endpoint,
         ShmAttachment::new(cli.shm_area_file),
         Arc::clone(&backend) as Arc<dyn GuiBackend>,
+        Arc::clone(&video_scanouts),
     );
     if cli.no_clipboard {
         session.set_clipboard_enabled(false);
@@ -577,7 +579,11 @@ fn run_platform(cli: CliArgs) {
     let mut video_codec_bridge = cli.video_codec_unix.and_then(|sock| {
         let factory: rsl_gui::video_codec::CodecBackendFactory =
             Arc::new(rsl_gui::video_codec::VenusVideoCodecBackend::connect_default);
-        match rsl_gui::video_codec::VideoCodecBridge::start(sock.clone(), factory) {
+        match rsl_gui::video_codec::VideoCodecBridge::start_with_scanouts(
+            sock.clone(),
+            factory,
+            Some(Arc::clone(&video_scanouts)),
+        ) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!(

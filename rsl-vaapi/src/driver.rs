@@ -7,28 +7,31 @@ use std::ptr;
 use std::sync::Mutex;
 
 use rsl_proto::video_codec::{
-    CODEC_H264, CODEC_VP9, DECODE_FLAG_FLUSH, DECODE_STATUS_FRAME_READY, ENCODE_FLAG_FORCE_IDR,
-    ENCODE_FLAG_LOW_LATENCY, ENCODE_STATUS_PACKET_READY, MAX_CODEC_DIM, MAX_CODEC_FRAME_BYTES,
-    PIXFMT_BGRA32, PIXFMT_NV12, VideoCodecCaps, VideoCodecMsg,
+    CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_VP9, DECODE_FLAG_EXPORT_SCANOUT, DECODE_FLAG_FLUSH,
+    DECODE_STATUS_FRAME_READY, ENCODE_FLAG_FORCE_IDR, ENCODE_FLAG_LOW_LATENCY,
+    ENCODE_STATUS_PACKET_READY, MAX_CODEC_DIM, MAX_CODEC_FRAME_BYTES, PIXFMT_BGRA32, PIXFMT_NV12,
+    VideoCodecCaps, VideoCodecMsg,
 };
 
 use crate::bitstream::{
-    assemble_h264_access_unit, extract_vp9_frame, synthesize_h264_pps, synthesize_h264_sps,
+    assemble_h264_access_unit, extract_av1_obus, extract_vp9_frame, synthesize_h264_pps,
+    synthesize_h264_sps, synthesize_hevc_pps, synthesize_hevc_sps, synthesize_hevc_vps,
 };
 use crate::drm_prime::SurfaceBacking;
 use crate::transport::CodecClient;
 use crate::va_abi::{
-    SIZEOF_VA_SLICE_PARAM_H264, VA_ATTRIB_NOT_SUPPORTED,
-    VA_CODED_BUF_STATUS_SINGLE_NALU, VA_CONFIG_ATTRIB_ENC_MAX_REF_FRAMES,
-    VA_CONFIG_ATTRIB_ENC_PACKED_HEADERS, VA_CONFIG_ATTRIB_RATE_CONTROL, VA_CONFIG_ATTRIB_RT_FORMAT,
-    VA_DISPLAY_DRM, VA_DISPLAY_MAJOR_MASK, VA_ENC_CODED_BUFFER_TYPE,
-    VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE, VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE,
-    VA_ENTRYPOINT_ENC_SLICE, VA_ENTRYPOINT_ENC_SLICE_LP, VA_ENTRYPOINT_VLD, VA_FOURCC_BGRA,
-    VA_FOURCC_NV12, VA_GENERIC_VALUE_TYPE_INTEGER, VA_IMAGE_BUFFER_TYPE, VA_LSB_FIRST,
-    VA_PICTURE_PARAMETER_BUFFER_TYPE, VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_HIGH,
-    VA_PROFILE_H264_MAIN, VA_PROFILE_VP9_PROFILE0, VA_RC_CBR, VA_RC_CQP, VA_RC_VBR,
-    VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420, VA_SLICE_DATA_BUFFER_TYPE,
-    VA_SLICE_PARAMETER_BUFFER_TYPE, VA_STATUS_ERROR_ALLOCATION_FAILED,
+    SIZEOF_VA_SLICE_PARAM_AV1, SIZEOF_VA_SLICE_PARAM_H264, SIZEOF_VA_SLICE_PARAM_HEVC,
+    VA_ATTRIB_NOT_SUPPORTED, VA_CODED_BUF_STATUS_SINGLE_NALU,
+    VA_CONFIG_ATTRIB_ENC_MAX_REF_FRAMES, VA_CONFIG_ATTRIB_ENC_PACKED_HEADERS,
+    VA_CONFIG_ATTRIB_RATE_CONTROL, VA_CONFIG_ATTRIB_RT_FORMAT, VA_DISPLAY_DRM,
+    VA_DISPLAY_MAJOR_MASK, VA_ENC_CODED_BUFFER_TYPE, VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE,
+    VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE, VA_ENTRYPOINT_ENC_SLICE, VA_ENTRYPOINT_ENC_SLICE_LP,
+    VA_ENTRYPOINT_VLD, VA_FOURCC_BGRA, VA_FOURCC_NV12, VA_GENERIC_VALUE_TYPE_INTEGER,
+    VA_IMAGE_BUFFER_TYPE, VA_LSB_FIRST, VA_PICTURE_PARAMETER_BUFFER_TYPE,
+    VA_PROFILE_AV1_PROFILE0, VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_HIGH,
+    VA_PROFILE_H264_MAIN, VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10, VA_PROFILE_VP9_PROFILE0,
+    VA_RC_CBR, VA_RC_CQP, VA_RC_VBR, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420,
+    VA_SLICE_DATA_BUFFER_TYPE, VA_SLICE_PARAMETER_BUFFER_TYPE, VA_STATUS_ERROR_ALLOCATION_FAILED,
     VA_STATUS_ERROR_INVALID_BUFFER, VA_STATUS_ERROR_INVALID_CONFIG,
     VA_STATUS_ERROR_INVALID_CONTEXT, VA_STATUS_ERROR_INVALID_DISPLAY,
     VA_STATUS_ERROR_INVALID_IMAGE, VA_STATUS_ERROR_INVALID_PARAMETER,
@@ -44,9 +47,10 @@ use crate::va_abi::{
     VADecPictureParameterBufferVP9, VADisplayAttribute, VADRMPRIMESurfaceDescriptor,
     VADriverContextP, VAEncPictureParameterBufferH264, VAEncSequenceParameterBufferH264,
     VAEntrypoint, VAGenericValue, VAGenericValueUnion, VAImage, VAImageFormat, VAImageID,
-    VAMFContextID, VAPictureParameterBufferH264, VAProfile, VARectangle, VASliceParameterBufferH264Prefix,
-    VASliceParameterBufferVP9Prefix, VAStatus, VASubpictureID, VASurfaceAttrib, VASurfaceID,
-    VASurfaceStatus, drm_state,
+    VAMFContextID, VAPictureParameterBufferH264, VAPictureParameterBufferHEVC, VAProfile,
+    VARectangle, VASliceParameterBufferAV1Prefix, VASliceParameterBufferH264Prefix,
+    VASliceParameterBufferHEVCPrefix, VASliceParameterBufferVP9Prefix, VAStatus, VASubpictureID,
+    VASurfaceAttrib, VASurfaceID, VASurfaceStatus, drm_state,
 };
 
 const VENDOR_STRING: &CStr = c"RSL Venus VA-API driver 0.1";
@@ -268,8 +272,15 @@ impl DriverState {
             out.push(VA_PROFILE_H264_MAIN);
             out.push(VA_PROFILE_H264_HIGH);
         }
+        if self.supports_decode(CODEC_HEVC) {
+            out.push(VA_PROFILE_HEVC_MAIN);
+            out.push(VA_PROFILE_HEVC_MAIN10);
+        }
         if self.supports_decode(CODEC_VP9) {
             out.push(VA_PROFILE_VP9_PROFILE0);
+        }
+        if self.supports_decode(CODEC_AV1) {
+            out.push(VA_PROFILE_AV1_PROFILE0);
         }
         out
     }
@@ -286,12 +297,32 @@ impl DriverState {
                     out.push(VA_ENTRYPOINT_ENC_SLICE_LP);
                 }
             }
+            VA_PROFILE_HEVC_MAIN | VA_PROFILE_HEVC_MAIN10 if self.supports_decode(CODEC_HEVC) => {
+                out.push(VA_ENTRYPOINT_VLD);
+            }
             VA_PROFILE_VP9_PROFILE0 if self.supports_decode(CODEC_VP9) => {
+                out.push(VA_ENTRYPOINT_VLD);
+            }
+            VA_PROFILE_AV1_PROFILE0 if self.supports_decode(CODEC_AV1) => {
                 out.push(VA_ENTRYPOINT_VLD);
             }
             _ => {}
         }
         out
+    }
+
+    fn zero_copy_decode_flags(&self) -> u32 {
+        match std::env::var("RSL_VAAPI_ZERO_COPY").ok().as_deref() {
+            Some("1") => DECODE_FLAG_EXPORT_SCANOUT,
+            Some("0") => 0,
+            _ => {
+                if (self.caps.decode_flags & DECODE_FLAG_EXPORT_SCANOUT) != 0 {
+                    DECODE_FLAG_EXPORT_SCANOUT
+                } else {
+                    0
+                }
+            }
+        }
     }
 
     fn make_pts_cookie(&mut self, surface_id: VASurfaceID) -> i64 {
@@ -326,15 +357,17 @@ impl DriverState {
             .unwrap_or(fallback_surface);
         self.surface_pending_ctx.remove(&target_id);
         if let Some(surface) = self.surfaces.get_mut(&target_id) {
-            surface.write_decoded_frame(
-                width,
-                height,
-                stride,
-                uv_offset,
-                uv_stride,
-                out_pixfmt,
-                pixels,
-            );
+            if !pixels.is_empty() {
+                surface.write_decoded_frame(
+                    width,
+                    height,
+                    stride,
+                    uv_offset,
+                    uv_stride,
+                    out_pixfmt,
+                    pixels,
+                );
+            }
             surface.scanout_token = if scanout_token != 0 {
                 Some(scanout_token)
             } else {
@@ -494,6 +527,131 @@ impl DriverState {
                 };
                 (CODEC_VP9, pkt, last_sps_pps)
             }
+            VA_PROFILE_HEVC_MAIN | VA_PROFILE_HEVC_MAIN10 => {
+                let mut pic_param: Option<VAPictureParameterBufferHEVC> = None;
+                let mut slice_params: Vec<VASliceParameterBufferHEVCPrefix> = Vec::new();
+                let mut slice_datas: Vec<Vec<u8>> = Vec::new();
+
+                for buf_id in &pending.buffers {
+                    let Some(buf) = self.buffers.get(buf_id) else {
+                        continue;
+                    };
+                    match buf.buf_type {
+                        VA_PICTURE_PARAMETER_BUFFER_TYPE
+                            if buf.data.len() >= size_of::<VAPictureParameterBufferHEVC>() =>
+                        {
+                            let p = unsafe {
+                                ptr::read_unaligned(
+                                    buf.data.as_ptr().cast::<VAPictureParameterBufferHEVC>(),
+                                )
+                            };
+                            pic_param = Some(p);
+                        }
+                        VA_SLICE_PARAMETER_BUFFER_TYPE => {
+                            let elem_size = (buf.size as usize).max(SIZEOF_VA_SLICE_PARAM_HEVC);
+                            for idx in 0..(buf.num_elements as usize) {
+                                let off = idx.saturating_mul(elem_size);
+                                if off + size_of::<VASliceParameterBufferHEVCPrefix>()
+                                    <= buf.data.len()
+                                {
+                                    let sp = unsafe {
+                                        ptr::read_unaligned(
+                                            buf.data
+                                                .as_ptr()
+                                                .add(off)
+                                                .cast::<VASliceParameterBufferHEVCPrefix>(),
+                                        )
+                                    };
+                                    slice_params.push(sp);
+                                }
+                            }
+                        }
+                        VA_SLICE_DATA_BUFFER_TYPE => {
+                            slice_datas.push(buf.data.clone());
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut hdr_opt = None;
+                let mut updated_hdr = last_sps_pps;
+                if let Some(ref pic) = pic_param {
+                    let mut hdr = synthesize_hevc_vps(config.profile, pic);
+                    hdr.extend_from_slice(&synthesize_hevc_sps(config.profile, pic));
+                    hdr.extend_from_slice(&synthesize_hevc_pps(pic));
+                    if hdr != updated_hdr || existing_session.is_none() {
+                        updated_hdr = hdr.clone();
+                        hdr_opt = Some(hdr);
+                    }
+                }
+
+                let mut nal_slices: Vec<&[u8]> = Vec::new();
+                if slice_params.len() == slice_datas.len() && !slice_params.is_empty() {
+                    for (sp, sd) in slice_params.iter().zip(slice_datas.iter()) {
+                        let start = sp.slice_data_offset as usize;
+                        let end = start.saturating_add(sp.slice_data_size as usize);
+                        if end <= sd.len() && sp.slice_data_size > 0 {
+                            nal_slices.push(&sd[start..end]);
+                        }
+                    }
+                } else if slice_datas.len() == 1 && !slice_params.is_empty() {
+                    let sd = &slice_datas[0];
+                    for sp in &slice_params {
+                        let start = sp.slice_data_offset as usize;
+                        let end = start.saturating_add(sp.slice_data_size as usize);
+                        if end <= sd.len() && sp.slice_data_size > 0 {
+                            nal_slices.push(&sd[start..end]);
+                        }
+                    }
+                } else {
+                    for sd in &slice_datas {
+                        if !sd.is_empty() {
+                            nal_slices.push(sd.as_slice());
+                        }
+                    }
+                }
+
+                let pkt = assemble_h264_access_unit(hdr_opt.as_deref(), &nal_slices);
+                (CODEC_HEVC, pkt, updated_hdr)
+            }
+            VA_PROFILE_AV1_PROFILE0 => {
+                let mut ranges: Vec<(u32, u32)> = Vec::new();
+                let mut sd_opt: Option<Vec<u8>> = None;
+                for buf_id in &pending.buffers {
+                    let Some(buf) = self.buffers.get(buf_id) else {
+                        continue;
+                    };
+                    match buf.buf_type {
+                        VA_SLICE_PARAMETER_BUFFER_TYPE => {
+                            let elem_size = (buf.size as usize).max(SIZEOF_VA_SLICE_PARAM_AV1);
+                            for idx in 0..(buf.num_elements as usize) {
+                                let off = idx.saturating_mul(elem_size);
+                                if off + size_of::<VASliceParameterBufferAV1Prefix>()
+                                    <= buf.data.len()
+                                {
+                                    let sp = unsafe {
+                                        ptr::read_unaligned(
+                                            buf.data
+                                                .as_ptr()
+                                                .add(off)
+                                                .cast::<VASliceParameterBufferAV1Prefix>(),
+                                        )
+                                    };
+                                    ranges.push((sp.slice_data_offset, sp.slice_data_size));
+                                }
+                            }
+                        }
+                        VA_SLICE_DATA_BUFFER_TYPE => {
+                            sd_opt = Some(buf.data.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let pkt = sd_opt
+                    .map(|sd| extract_av1_obus(&sd, &ranges))
+                    .unwrap_or_default();
+                (CODEC_AV1, pkt, last_sps_pps)
+            }
             _ => return VA_STATUS_ERROR_UNSUPPORTED_PROFILE,
         };
 
@@ -504,7 +662,7 @@ impl DriverState {
         let session_id = if let Some(sid) = existing_session {
             sid
         } else {
-            let extradata = if codec_id == CODEC_H264 {
+            let extradata = if codec_id == CODEC_H264 || codec_id == CODEC_HEVC {
                 new_sps_pps.clone()
             } else {
                 Vec::new()
@@ -532,10 +690,11 @@ impl DriverState {
 
         let pts_cookie = self.make_pts_cookie(target_surface);
         self.surface_pending_ctx.insert(target_surface, ctx_id);
+        let decode_flags = self.zero_copy_decode_flags();
 
         match self.client.rpc(&VideoCodecMsg::DecodePacket {
             session_id,
-            flags: 0,
+            flags: decode_flags,
             pts: pts_cookie,
             out_pixfmt,
             data: packet,
@@ -2789,6 +2948,198 @@ mod tests {
         assert_eq!(unsafe { (vt.vaDestroyImage.unwrap())(ctx_ptr, img.image_id) }, VA_STATUS_SUCCESS);
         assert_eq!(unsafe { (vt.vaTerminate.unwrap())(ctx_ptr) }, VA_STATUS_SUCCESS);
 
+        unsafe { std::env::remove_var(ENV_VIDEO_CODEC_SOCK) };
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_hevc_av1_and_zero_copy_scanout_decode() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let sock = temp_sock_path("hevc-av1-zc");
+        let (stop, handle) = spawn_mock_bridge(sock.clone(), |req| match req {
+            VideoCodecMsg::QueryCaps => {
+                let mut c = hw_caps();
+                c.decode_codec_mask |= (1 << CODEC_HEVC) | (1 << CODEC_AV1);
+                c.decode_flags = DECODE_FLAG_EXPORT_SCANOUT;
+                VideoCodecMsg::CapsRsp(c)
+            }
+            VideoCodecMsg::DecodeCreate { codec, .. } => {
+                assert!(codec == CODEC_HEVC || codec == CODEC_AV1);
+                VideoCodecMsg::SessionCreated {
+                    session_id: codec + 100,
+                    hw_active: 1,
+                    negotiated_pixfmt: PIXFMT_NV12,
+                }
+            }
+            VideoCodecMsg::DecodePacket {
+                flags,
+                pts,
+                data,
+                ..
+            } => {
+                assert_ne!(flags & DECODE_FLAG_EXPORT_SCANOUT, 0);
+                assert!(!data.is_empty());
+                VideoCodecMsg::DecodedFrame {
+                    status: DECODE_STATUS_FRAME_READY,
+                    width: 64,
+                    height: 64,
+                    stride: 64,
+                    uv_offset: 64 * 64,
+                    uv_stride: 64,
+                    out_pixfmt: PIXFMT_NV12,
+                    scanout_token: 0x8000_0042,
+                    pts,
+                    interlaced: 0,
+                    pixels: Vec::new(), // Zero-readback: no pixels over vsock!
+                }
+            }
+            _ => VideoCodecMsg::Ok,
+        });
+
+        unsafe { std::env::set_var(ENV_VIDEO_CODEC_SOCK, &sock) };
+        let (mut ctx, _vt) = make_ctx();
+        let ctx_ptr = &raw mut *ctx;
+        assert_eq!(unsafe { va_driver_init(ctx_ptr) }, VA_STATUS_SUCCESS);
+        let vt = unsafe { &*ctx.vtable };
+
+        let mut profiles = [0; 16];
+        let mut nprof = 0;
+        assert_eq!(
+            unsafe { (vt.vaQueryConfigProfiles.unwrap())(ctx_ptr, profiles.as_mut_ptr(), &mut nprof) },
+            VA_STATUS_SUCCESS
+        );
+        let plist = &profiles[..(nprof as usize)];
+        assert!(plist.contains(&VA_PROFILE_HEVC_MAIN));
+        assert!(plist.contains(&VA_PROFILE_AV1_PROFILE0));
+
+        // HEVC zero-copy decode
+        let mut hcfg = 0;
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateConfig.unwrap())(
+                    ctx_ptr,
+                    VA_PROFILE_HEVC_MAIN,
+                    VA_ENTRYPOINT_VLD,
+                    ptr::null_mut(),
+                    0,
+                    &mut hcfg,
+                )
+            },
+            VA_STATUS_SUCCESS
+        );
+        let mut surf = 0;
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateSurfaces2.unwrap())(
+                    ctx_ptr,
+                    VA_RT_FORMAT_YUV420,
+                    64,
+                    64,
+                    &mut surf,
+                    1,
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            VA_STATUS_SUCCESS
+        );
+        let mut hctx = 0;
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateContext.unwrap())(ctx_ptr, hcfg, 64, 64, 0, &mut surf, 1, &mut hctx)
+            },
+            VA_STATUS_SUCCESS
+        );
+        let mut hpic: VAPictureParameterBufferHEVC = unsafe { std::mem::zeroed() };
+        hpic.pic_width_in_luma_samples = 64;
+        hpic.pic_height_in_luma_samples = 64;
+        hpic.pic_fields = 1; // 4:2:0
+        let mut hsd = [0x26u8, 0x01, 0xAF, 0x09];
+        let mut b1 = 0;
+        let mut b2 = 0;
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateBuffer.unwrap())(
+                    ctx_ptr,
+                    hctx,
+                    VA_PICTURE_PARAMETER_BUFFER_TYPE,
+                    size_of::<VAPictureParameterBufferHEVC>() as u32,
+                    1,
+                    (&raw mut hpic).cast::<c_void>(),
+                    &mut b1,
+                )
+            },
+            VA_STATUS_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateBuffer.unwrap())(
+                    ctx_ptr,
+                    hctx,
+                    VA_SLICE_DATA_BUFFER_TYPE,
+                    hsd.len() as u32,
+                    1,
+                    hsd.as_mut_ptr().cast::<c_void>(),
+                    &mut b2,
+                )
+            },
+            VA_STATUS_SUCCESS
+        );
+        let mut bufs = [b1, b2];
+        assert_eq!(unsafe { (vt.vaBeginPicture.unwrap())(ctx_ptr, hctx, surf) }, VA_STATUS_SUCCESS);
+        assert_eq!(unsafe { (vt.vaRenderPicture.unwrap())(ctx_ptr, hctx, bufs.as_mut_ptr(), 2) }, VA_STATUS_SUCCESS);
+        assert_eq!(unsafe { (vt.vaEndPicture.unwrap())(ctx_ptr, hctx) }, VA_STATUS_SUCCESS);
+
+        // Verify scanout_token was stored on the surface without requiring pixel readback
+        {
+            let st = unsafe { lock_state(ctx_ptr) }.unwrap();
+            assert_eq!(st.surfaces.get(&surf).unwrap().scanout_token, Some(0x8000_0042));
+        }
+
+        // AV1 zero-copy decode
+        let mut acfg = 0;
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateConfig.unwrap())(
+                    ctx_ptr,
+                    VA_PROFILE_AV1_PROFILE0,
+                    VA_ENTRYPOINT_VLD,
+                    ptr::null_mut(),
+                    0,
+                    &mut acfg,
+                )
+            },
+            VA_STATUS_SUCCESS
+        );
+        let mut actx = 0;
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateContext.unwrap())(ctx_ptr, acfg, 64, 64, 0, &mut surf, 1, &mut actx)
+            },
+            VA_STATUS_SUCCESS
+        );
+        let mut asd = [0x0Au8, 0x0B, 0x00, 0x00];
+        let mut abuf = 0;
+        assert_eq!(
+            unsafe {
+                (vt.vaCreateBuffer.unwrap())(
+                    ctx_ptr,
+                    actx,
+                    VA_SLICE_DATA_BUFFER_TYPE,
+                    asd.len() as u32,
+                    1,
+                    asd.as_mut_ptr().cast::<c_void>(),
+                    &mut abuf,
+                )
+            },
+            VA_STATUS_SUCCESS
+        );
+        assert_eq!(unsafe { (vt.vaBeginPicture.unwrap())(ctx_ptr, actx, surf) }, VA_STATUS_SUCCESS);
+        assert_eq!(unsafe { (vt.vaRenderPicture.unwrap())(ctx_ptr, actx, &mut abuf, 1) }, VA_STATUS_SUCCESS);
+        assert_eq!(unsafe { (vt.vaEndPicture.unwrap())(ctx_ptr, actx) }, VA_STATUS_SUCCESS);
+
+        assert_eq!(unsafe { (vt.vaTerminate.unwrap())(ctx_ptr) }, VA_STATUS_SUCCESS);
         unsafe { std::env::remove_var(ENV_VIDEO_CODEC_SOCK) };
         stop.store(true, Ordering::Release);
         let _ = handle.join();
