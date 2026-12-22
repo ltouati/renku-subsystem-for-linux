@@ -152,8 +152,8 @@ struct DrmVirtgpuMap {
 #[repr(C)]
 struct DrmVirtgpuResourceInfo {
     bo_handle: u32,
-    size: u32,
     res_handle: u32,
+    size: u32,
     blob_mem: u32,
 }
 
@@ -1430,6 +1430,27 @@ impl DmabufBacking {
         })
     }
 
+    fn wait_gpu(&self) {
+        let mut pfd = libc::pollfd {
+            fd: self._dmabuf_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&raw mut pfd, 1, 50) };
+        if self.is_virtgpu
+            && self.bo_handle != 0
+            && let Some(ref dfd) = self.drm_fd
+        {
+            let mut wait = DrmVirtgpu3dWait {
+                handle: self.bo_handle,
+                flags: 0,
+            };
+            unsafe {
+                libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_VIRTGPU_WAIT as _, &mut wait);
+            }
+        }
+    }
+
     fn sync_from_host(&self, x: u32, y: u32, w: u32, h: u32) {
         if !self.is_virtgpu || self.bo_handle == 0 {
             return;
@@ -1552,6 +1573,9 @@ struct SurfaceState {
     pending_buffer: Option<Option<u32>>,
     last_frame: Option<SurfaceFrame>,
     last_dmabuf: Option<DmabufSurfaceFrame>,
+    /// Recently committed zero-copy `wl_buffer` IDs (2-deep ring: currently scanning out
+    /// + in-flight to host) held until a newer commit advances the ring.
+    active_dmabuf_bufs: VecDeque<u32>,
     /// Pending damage rects `(x, y, w, h, is_buffer_coords)`.
     /// `wl_surface.damage` sets `is_buffer_coords = false` (scaled by `buffer_scale` on commit);
     /// `wl_surface.damage_buffer` sets `is_buffer_coords = true`.
@@ -4128,11 +4152,13 @@ impl WaylandClient {
             return;
         };
 
-        // Zero-readback VirtIO-GPU Venus DMA-BUF path: record `res_id` without CPU mmap/copy.
+        // Zero-readback VirtIO-GPU Venus DMA-BUF path: wait for GPU rendering to complete,
+        // then record `res_id` without CPU mmap/copy.
         if let BufferBacking::Dmabuf(ref dmabuf) = info.backing
             && dmabuf.virtgpu_res_id != 0
             && dmabuf.ptr.is_null()
         {
+            dmabuf.wait_gpu();
             surf.last_dmabuf = Some(DmabufSurfaceFrame {
                 res_id: dmabuf.virtgpu_res_id,
                 width: bw,
@@ -4926,12 +4952,62 @@ impl WaylandClient {
                 Some(buf_id) => {
                     self.update_surface_frame(surf_id, buf_id, &damage_rects);
                     committed_new_frame = true;
-                    let rel = WlMsgWriter::new(buf_id, 0);
-                    self.send_wl(rel.finish())?;
+                    let is_zero_copy_dmabuf = self
+                        .surfaces
+                        .get(&surf_id)
+                        .is_some_and(|s| s.last_dmabuf.is_some());
+                    if is_zero_copy_dmabuf {
+                        // Keep a 2-deep hold ring (in-flight + currently scanning out on host)
+                        // so triple-buffered clients like Chrome never clear or draw into the
+                        // dmabuf while venus_guestd is still blitting it to the display.
+                        let mut to_release = Vec::new();
+                        if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                            if !surf.active_dmabuf_bufs.contains(&buf_id) {
+                                surf.active_dmabuf_bufs.push_back(buf_id);
+                            }
+                            while surf.active_dmabuf_bufs.len() > 2 {
+                                if let Some(old_id) = surf.active_dmabuf_bufs.pop_front() {
+                                    to_release.push(old_id);
+                                }
+                            }
+                        }
+                        for old_id in to_release {
+                            if old_id != buf_id && self.objects.contains_key(&old_id) {
+                                let rel = WlMsgWriter::new(old_id, 0);
+                                self.send_wl(rel.finish())?;
+                            }
+                        }
+                    } else {
+                        let to_release: Vec<u32> = self
+                            .surfaces
+                            .get_mut(&surf_id)
+                            .map(|s| s.active_dmabuf_bufs.drain(..).collect())
+                            .unwrap_or_default();
+                        for old_id in to_release {
+                            if old_id != buf_id && self.objects.contains_key(&old_id) {
+                                let rel = WlMsgWriter::new(old_id, 0);
+                                self.send_wl(rel.finish())?;
+                            }
+                        }
+                        let rel = WlMsgWriter::new(buf_id, 0);
+                        self.send_wl(rel.finish())?;
+                    }
                 }
                 None => {
-                    if let Some(surf) = self.surfaces.get_mut(&surf_id) {
-                        surf.last_frame = None;
+                    let to_release: Vec<u32> = self
+                        .surfaces
+                        .get_mut(&surf_id)
+                        .map(|surf| {
+                            surf.last_frame = None;
+                            surf.last_dmabuf = None;
+                            surf.active_dmabuf_bufs.drain(..).collect()
+                        })
+                        .unwrap_or_default();
+                    for old_id in to_release {
+                        if self.objects.contains_key(&old_id) {
+                            let rel = WlMsgWriter::new(old_id, 0);
+                            self.send_wl(rel.finish())?;
+                        }
                     }
                     committed_new_frame = true;
                 }

@@ -162,13 +162,24 @@ impl VenusScanoutClient {
         req[20..24].copy_from_slice(&pid.to_le_bytes());
 
         let mut rsp = [0u8; 8];
-        let ok = if let Some(ref mut s) = self.stream {
+        let mut ok = if let Some(ref mut s) = self.stream {
             s.write_all(&req).is_ok() && s.read_exact(&mut rsp).is_ok()
         } else {
             false
         };
         if !ok {
+            // Reconnect once if vmm-cli closed the idle UDS connection.
             self.stream = None;
+            if let Ok(mut s) = UnixStream::connect(&self.sock_path) {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+                if s.write_all(&req).is_ok() && s.read_exact(&mut rsp).is_ok() {
+                    self.stream = Some(s);
+                    ok = true;
+                }
+            }
+        }
+        if !ok {
             return None;
         }
         let rc = i32::from_le_bytes([rsp[0], rsp[1], rsp[2], rsp[3]]);
@@ -524,8 +535,11 @@ impl GuiSession {
         });
 
         let mut scanout_client = VenusScanoutClient::new(self.scanout_sock_override.clone());
-        let dmabuf_enabled =
-            self.backend.supports_3d_overlay() && scanout_client.is_available();
+        let dmabuf_opt_in = self.scanout_sock_override.is_some()
+            || std::env::var("RENKU_RSL_DMABUF").is_ok_and(|v| v == "1");
+        let dmabuf_enabled = dmabuf_opt_in
+            && self.backend.supports_3d_overlay()
+            && scanout_client.is_available();
         if dmabuf_enabled {
             self.sender.send(&GuiHostMsg::DmabufCap { enabled: true });
         }
@@ -659,14 +673,25 @@ impl GuiSession {
                     buf_height,
                     stride,
                     drm_format,
-                    flags,
+                    flags: _wl_flags,
                     seq,
                 } => {
+                    // Map DRM FourCC to RenkuOS app_server overlay format bit:
+                    // kOverlayFlagFormatRGBA8888 = (1 << 3) for AB24/XB24; 0 for AR24/XR24.
+                    const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+                    const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+                    let overlay_flags = if drm_format == DRM_FORMAT_ABGR8888
+                        || drm_format == DRM_FORMAT_XBGR8888
+                    {
+                        1u32 << 3
+                    } else {
+                        0u32
+                    };
                     if let Some(tok) = scanout_client.resolve_scanout_token(
                         res_id, buf_width, buf_height, stride, drm_format,
                     ) {
                         let _ = self.backend.set_window_3d_overlay(
-                            window_id, tok, buf_width, buf_height, flags,
+                            window_id, tok, buf_width, buf_height, overlay_flags,
                         );
                     }
                     self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
@@ -1349,7 +1374,7 @@ mod tests {
         );
         assert_eq!(
             mock.overlays.lock().unwrap().as_slice(),
-            &[(3, 0x9000 + 55, 1024, 768, 1)]
+            &[(3, 0x9000 + 55, 1024, 768, 0)]
         );
 
         drop(client);

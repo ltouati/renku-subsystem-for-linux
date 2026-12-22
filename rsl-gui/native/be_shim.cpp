@@ -487,15 +487,18 @@ public:
         ReleaseBitmap();
     }
 
-    void Set3DOverlayActive(bool active, uint32_t token = 0, uint32_t src_w = 0, uint32_t src_h = 0) {
+    void Set3DOverlayActive(bool active, uint32_t token = 0, uint32_t src_w = 0,
+                            uint32_t src_h = 0, uint32_t flags = 0) {
         if (active && token != 0) {
             overlay_token_ = token;
             overlay_src_w_ = src_w;
             overlay_src_h_ = src_h;
+            overlay_flags_ = flags;
         } else {
             overlay_token_ = 0;
             overlay_src_w_ = 0;
             overlay_src_h_ = 0;
+            overlay_flags_ = 0;
         }
         if (has_3d_overlay_ == active) return;
         has_3d_overlay_ = active;
@@ -506,6 +509,7 @@ public:
     uint32_t OverlayToken() const { return overlay_token_; }
     uint32_t OverlaySrcW() const { return overlay_src_w_; }
     uint32_t OverlaySrcH() const { return overlay_src_h_; }
+    uint32_t OverlayFlags() const { return overlay_flags_; }
 
     void ApplyFrame(uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
                     uint32_t dw, uint32_t dh, uint32_t src_stride,
@@ -571,13 +575,8 @@ public:
 
     void Draw(BRect updateRect) override {
         if (has_3d_overlay_) {
-            // Transparent punch-through so app_server's premultiplied desktop blends over
-            // the hardware Venus underlay without overwriting it with stale 2D pixels.
-            drawing_mode prev = DrawingMode();
-            SetDrawingMode(B_OP_COPY);
-            SetHighColor(0, 0, 0, 0);
-            FillRect(updateRect);
-            SetDrawingMode(prev);
+            // app_server's Compositor handles underlay alpha-punching in underlayRegion;
+            // avoid issuing a redundant 2D dirty-rect FillRect here.
             return;
         }
         if (bitmap_ != nullptr) {
@@ -771,6 +770,7 @@ private:
     uint32_t overlay_token_ = 0;
     uint32_t overlay_src_w_ = 0;
     uint32_t overlay_src_h_ = 0;
+    uint32_t overlay_flags_ = 0;
     size_t bmp_bytes_ = 0;
     uint32_t buttons_down_ = 0;
 };
@@ -2239,7 +2239,7 @@ public:
     }
 
     bool SetWindow3DOverlay(uint32_t wid, uint32_t scanout_token, uint32_t src_w,
-                            uint32_t src_h, uint32_t /*wayland_flags*/) {
+                            uint32_t src_h, uint32_t overlay_flags) {
         FnGetWindowToken fn_tok = nullptr;
         FnSetWindow3DOverlay fn_set = nullptr;
         if (!Resolve3DOverlayFns(&fn_tok, &fn_set)) return false;
@@ -2259,14 +2259,12 @@ public:
                 int32 win_token = fn_tok(win);
                 if (win_token >= 0) {
                     BRect r = win->SurfaceView()->Frame();
-                    // Always use B_ACCELERANT_LAYER_FLAG_UNDERLAY (0x10) when attaching;
-                    // Wayland zwp_linux_buffer_params flags are not accelerant layer flags.
-                    constexpr uint32 kLayerFlagUnderlay = 0x10U;
-                    uint32 overlay_flags = (scanout_token != 0) ? kLayerFlagUnderlay : 0U;
-                    status_t st = fn_set(win_token, scanout_token, src_w, src_h, overlay_flags,
+                    status_t st = fn_set(win_token, scanout_token, src_w, src_h,
+                                         (scanout_token != 0) ? overlay_flags : 0U,
                                          r.left, r.top, r.right, r.bottom, &active);
                     if (st == B_OK && active && scanout_token != 0) {
-                        win->SurfaceView()->Set3DOverlayActive(true, scanout_token, src_w, src_h);
+                        win->SurfaceView()->Set3DOverlayActive(
+                            true, scanout_token, src_w, src_h, overlay_flags);
                     } else if (scanout_token == 0) {
                         win->SurfaceView()->Set3DOverlayActive(false);
                     }
@@ -2517,8 +2515,8 @@ void ShimWindow::FrameResized(float newW, float newH) {
                 BRect r = view_->Frame();
                 bool active = false;
                 (void)fn_set(win_token, view_->OverlayToken(), view_->OverlaySrcW(),
-                             view_->OverlaySrcH(), 0x10U, r.left, r.top, r.right, r.bottom,
-                             &active);
+                             view_->OverlaySrcH(), view_->OverlayFlags(), r.left, r.top, r.right,
+                             r.bottom, &active);
             }
         }
     }
