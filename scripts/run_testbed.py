@@ -62,7 +62,9 @@ def suite_name_from_path(path: Path) -> str:
     return stem
 
 
-def discover_suites(scripts_dir: Path = SCRIPTS_DIR) -> list[tuple[str, Path]]:
+def discover_suites(
+    scripts_dir: Path = SCRIPTS_DIR, include_stress: bool = False
+) -> list[tuple[str, Path]]:
     found = {
         suite_name_from_path(p): p for p in sorted(scripts_dir.glob("test_*_qemu.py"))
     }
@@ -72,6 +74,9 @@ def discover_suites(scripts_dir: Path = SCRIPTS_DIR) -> list[tuple[str, Path]]:
             ordered.append((name, found.pop(name)))
     for name in sorted(found):
         ordered.append((name, found[name]))
+    if include_stress:
+        for p in sorted(scripts_dir.glob("stress_*_qemu.py")):
+            ordered.append((p.stem[: -len("_qemu")], p))
     return ordered
 
 
@@ -194,6 +199,11 @@ def main(argv: list[str] | None = None) -> int:
         help="List discovered suites and exit.",
     )
     parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="Also include QEMU stress suites (`stress_*_qemu.py`).",
+    )
+    parser.add_argument(
         "--fail-fast",
         action="store_true",
         help="Stop immediately after the first failing suite.",
@@ -217,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    all_suites = discover_suites()
+    all_suites = discover_suites(include_stress=args.stress)
     if args.list:
         for name, path in all_suites:
             print(f"{name:20s} {path.relative_to(REPO_ROOT)}")
