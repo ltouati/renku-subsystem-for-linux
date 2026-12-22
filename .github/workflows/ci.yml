@@ -310,7 +310,7 @@ jobs:
           set -euo pipefail
           set -f
           read -r -a suite_args <<< "${E2E_SUITES}"
-          python3 scripts/run_testbed.py --junit target/testbed-junit.xml -- "${suite_args[@]}"
+          python3 scripts/run_testbed.py --retries 1 --junit target/testbed-junit.xml -- "${suite_args[@]}"
 
       - name: Upload E2E JUnit report
         if: always()

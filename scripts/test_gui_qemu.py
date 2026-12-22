@@ -159,7 +159,25 @@ def run_cmd(cmd, **kwargs):
     return res
 
 
+def ensure_wl_demo():
+    if WL_DEMO.exists():
+        return
+    src = VMM_ROOT / "rsl-gui/wl_demo.c"
+    if not src.exists():
+        return
+    WL_DEMO.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        ["gcc", "-O2", "-static", str(src), "-o", str(WL_DEMO)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        run_cmd(["gcc", "-O2", str(src), "-o", str(WL_DEMO)])
+
+
 def main():
+    ensure_wl_demo()
     for path in (BASE_IMAGE, HAIKU_HPKG, BFS_SHELL, VMM_CLI, RSLD_BIN, RSL_BIN, RSL_GUI, GUI_VERIFIER, RSL_AGENT, WL_DEMO, LINUX_KERNEL, LINUX_DISK):
         if not path.exists():
             print(f"MISSING required artifact: {path}", file=sys.stderr)

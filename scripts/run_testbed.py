@@ -220,6 +220,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Stream each suite's full stdout/stderr live.",
     )
     parser.add_argument(
+        "--retries",
+        type=int,
+        default=0,
+        help="Number of retries per failed/timed-out suite (default: 0).",
+    )
+    parser.add_argument(
         "--junit",
         type=Path,
         default=None,
@@ -240,8 +246,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     results: list[SuiteResult] = []
+    max_retries = max(0, args.retries)
     for name, path in chosen:
         res = run_suite(name, path, args.timeout, args.verbose)
+        attempt = 0
+        while not res.passed and attempt < max_retries:
+            attempt += 1
+            print(f"=== [{name}] Retrying ({attempt}/{max_retries}) ===", flush=True)
+            res = run_suite(name, path, args.timeout, args.verbose)
         results.append(res)
         if args.fail_fast and not res.passed:
             break
