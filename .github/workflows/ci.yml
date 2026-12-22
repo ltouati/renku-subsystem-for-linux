@@ -279,7 +279,9 @@ jobs:
   qemu-e2e:
     name: QEMU Nested-SVM E2E Testbed
     needs: package-renku-x86_64
-    if: vars.RSL_ENABLE_QEMU_E2E == 'true' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RSL_ENABLE_QEMU_E2E == 'true')
+      || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, linux, x64, kvm]
     steps:
       - name: Checkout repository
