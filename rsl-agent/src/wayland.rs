@@ -4495,9 +4495,12 @@ impl WaylandClient {
         let (mut base_w, mut base_h) = self
             .surfaces
             .get(&root_surf_id)
-            .and_then(|s| s.last_frame.as_ref())
-            .filter(|f| f.width > 1 || f.height > 1)
-            .map(|f| (f.width, f.height))
+            .and_then(|s| {
+                s.last_dmabuf
+                    .map(|d| (d.width, d.height))
+                    .or_else(|| s.last_frame.as_ref().map(|f| (f.width, f.height)))
+            })
+            .filter(|&(w, h)| w > 1 || h > 1)
             .unwrap_or((0, 0));
 
         let mut has_sub_frames = false;
