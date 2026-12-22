@@ -171,6 +171,14 @@ def main() -> None:
         for rel_dst, src in required_bins.items():
             copy_exec(src, stage / rel_dst)
 
+        for vaapi_cand in (
+            VMM_ROOT / "target/x86_64-unknown-linux-gnu/release/librsl_vaapi.so",
+            VMM_ROOT / "target/release/librsl_vaapi.so",
+        ):
+            if vaapi_cand.is_file():
+                copy_exec(vaapi_cand, stage / "data/rsl/rsl_drv_video.so")
+                break
+
         # Ensure rsl-gui has its HVIF icon + app signature attached via xres (or pure-Python fallback).
         rsl_gui_staged = stage / "bin/rsl-gui"
         rsl_tray_staged = stage / "data/rsl/rsl-tray"

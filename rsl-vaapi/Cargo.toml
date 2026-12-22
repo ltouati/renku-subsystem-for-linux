@@ -1,0 +1,14 @@
+[package]
+name = "rsl-vaapi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "VA-API driver (rsl_drv_video.so) bridging Linux apps to RenkuOS Venus hardware video decode/encode over AF_VSOCK"
+
+[lib]
+name = "rsl_vaapi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+rsl-proto = { path = "../rsl-proto" }

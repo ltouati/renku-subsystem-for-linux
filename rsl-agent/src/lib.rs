@@ -917,7 +917,65 @@ pub(crate) fn has_virtio_gpu_venus_context_init() -> bool {
 
 /// Inject WebGL + WebGPU flags for Chromium-family browsers while preserving
 /// explicit caller overrides and `--help`/`--version` invocations.
-pub fn augment_browser_gpu_args(argv: &[String], has_hw_venus: bool) -> Vec<String> {
+pub const GUEST_VAAPI_DRI_DIR: &str = "/usr/local/lib/rsl-dri";
+pub const GUEST_VAAPI_DRIVER_PATH: &str = "/usr/local/lib/rsl-dri/rsl_drv_video.so";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn has_hw_video_codec() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if !Path::new(GUEST_VAAPI_DRIVER_PATH).is_file() {
+            return false;
+        }
+        let Ok(mut stream) =
+            interop::connect_host_vsock(rsl_proto::video_codec::DEFAULT_VIDEO_CODEC_VSOCK_PORT)
+        else {
+            return false;
+        };
+        {
+            use std::os::unix::io::AsRawFd;
+            let tv = libc::timeval {
+                tv_sec: 1,
+                tv_usec: 0,
+            };
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&raw const tv).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDTIMEO,
+                    (&raw const tv).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                );
+            }
+        }
+        if rsl_proto::video_codec::write_codec_msg(
+            &mut stream,
+            &rsl_proto::video_codec::VideoCodecMsg::QueryCaps,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        matches!(
+            rsl_proto::video_codec::read_codec_msg(&mut stream),
+            Ok(Some(rsl_proto::video_codec::VideoCodecMsg::CapsRsp(caps)))
+                if caps.hw_decode_backend != 0 || caps.hw_encode_backend != 0
+        )
+    })
+}
+
+pub fn augment_browser_gpu_args(
+    argv: &[String],
+    has_hw_venus: bool,
+    has_hw_vaapi: bool,
+) -> Vec<String> {
     let Some(prog) = argv.first() else {
         return Vec::new();
     };
@@ -970,6 +1028,12 @@ pub fn augment_browser_gpu_args(argv: &[String], has_hw_venus: bool) -> Vec<Stri
                 out.push(arg.to_string());
             }
         }
+        if has_hw_vaapi && !has_flag("--enable-features") {
+            out.push(
+                "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks"
+                    .to_string(),
+            );
+        }
     } else if !has_flag("--enable-unsafe-swiftshader") && !has_flag("--ignore-gpu-blocklist") {
         out.push("--enable-unsafe-swiftshader".to_string());
     }
@@ -988,7 +1052,11 @@ fn build_base_command(
     let has_hw_venus = has_virtio_gpu_venus_context_init();
     #[cfg(not(target_os = "linux"))]
     let has_hw_venus = false;
-    let effective_argv = augment_browser_gpu_args(argv, has_hw_venus);
+    #[cfg(target_os = "linux")]
+    let has_hw_vaapi = has_hw_venus && has_hw_video_codec();
+    #[cfg(not(target_os = "linux"))]
+    let has_hw_vaapi = false;
+    let effective_argv = augment_browser_gpu_args(argv, has_hw_venus, has_hw_vaapi);
     let prog = effective_argv
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
@@ -1091,6 +1159,10 @@ fn build_base_command(
                 // OOM errors propagate cleanly instead of aborting virgl_render_server.
                 cmd.env("VN_PERF", "no_async_set_alloc,no_async_queue_submit");
                 cmd.env("ZINK_DEBUG", "flushsync");
+            }
+            if Path::new(GUEST_VAAPI_DRIVER_PATH).is_file() {
+                cmd.env("LIBVA_DRIVERS_PATH", GUEST_VAAPI_DRI_DIR);
+                cmd.env("LIBVA_DRIVER_NAME", "rsl");
             }
         } else if Path::new("/usr/share/vulkan/icd.d/lvp_icd.json").exists() {
             cmd.env("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
@@ -1895,7 +1967,7 @@ mod tests {
     fn test_augment_browser_gpu_args_hw_venus_and_swiftshader_fallback() {
         let chrome = vec!["/usr/bin/google-chrome-stable".to_string(), "https://example.com".to_string()];
         // Without hardware Venus: WebGPU + SwiftShader WebGL/WebGPU fallback
-        let sw = augment_browser_gpu_args(&chrome, false);
+        let sw = augment_browser_gpu_args(&chrome, false, false);
         assert_eq!(
             sw,
             vec![
@@ -1906,8 +1978,8 @@ mod tests {
                 "https://example.com",
             ]
         );
-        // With hardware Venus: WebGPU + ANGLE-GL (Zink->Venus) + GPU rasterization (no SwiftShader forced)
-        let hw = augment_browser_gpu_args(&chrome, true);
+        // With hardware Venus (no HW VA-API): WebGPU + ANGLE-GL (Zink->Venus) + GPU rasterization
+        let hw = augment_browser_gpu_args(&chrome, true, false);
         assert_eq!(
             hw,
             vec![
@@ -1921,13 +1993,29 @@ mod tests {
                 "https://example.com",
             ]
         );
+        // With hardware Venus + HW VA-API: also injects Chrome VA-API decode/encode feature flags
+        let hw_va = augment_browser_gpu_args(&chrome, true, true);
+        assert_eq!(
+            hw_va,
+            vec![
+                "/usr/bin/google-chrome-stable",
+                "--enable-unsafe-webgpu",
+                "--disable-features=WebRtcPipeWireCamera",
+                "--ignore-gpu-blocklist",
+                "--use-gl=angle",
+                "--use-angle=gl",
+                "--enable-gpu-rasterization",
+                "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks",
+                "https://example.com",
+            ]
+        );
         // Non-browser commands, --version, and explicit --disable-gpu are untouched
         let sh = vec!["/bin/bash".to_string(), "-l".to_string()];
-        assert_eq!(augment_browser_gpu_args(&sh, false), sh);
+        assert_eq!(augment_browser_gpu_args(&sh, false, false), sh);
         let ver = vec!["google-chrome".to_string(), "--version".to_string()];
-        assert_eq!(augment_browser_gpu_args(&ver, false), ver);
+        assert_eq!(augment_browser_gpu_args(&ver, false, false), ver);
         let nogpu = vec!["google-chrome".to_string(), "--disable-gpu".to_string()];
-        assert_eq!(augment_browser_gpu_args(&nogpu, true), nogpu);
+        assert_eq!(augment_browser_gpu_args(&nogpu, true, true), nogpu);
         // Existing caller flags are not duplicated
         let custom = vec![
             "chromium".to_string(),
@@ -1935,6 +2023,6 @@ mod tests {
             "--disable-features=WebRtcPipeWireCamera".to_string(),
             "--enable-unsafe-swiftshader".to_string(),
         ];
-        assert_eq!(augment_browser_gpu_args(&custom, false), custom);
+        assert_eq!(augment_browser_gpu_args(&custom, false, false), custom);
     }
 }

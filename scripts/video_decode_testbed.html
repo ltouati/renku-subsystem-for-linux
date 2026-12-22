@@ -1,0 +1,448 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RSL Video Decode &amp; VA-API Testbed</title>
+<style>
+  :root {
+    --bg: #0f131a;
+    --panel: #181e29;
+    --border: #2a3345;
+    --text: #e6ecf5;
+    --muted: #93a1b8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --accent: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  .sub { color: var(--muted); margin-bottom: 16px; }
+  .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 18px; flex-wrap: wrap; }
+  button {
+    background: var(--accent);
+    color: #0b1020;
+    border: 0;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.secondary { background: #293347; color: var(--text); }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  .card h2 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .badge {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #283244;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .badge.ok { background: rgba(52,211,153,.15); color: var(--ok); }
+  .badge.err { background: rgba(248,113,113,.15); color: var(--err); }
+  .badge.warn { background: rgba(251,191,36,.15); color: var(--warn); }
+  video, canvas {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border-radius: 6px;
+    display: block;
+    margin-bottom: 8px;
+  }
+  .stats {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: pre-wrap;
+  }
+  pre#log {
+    margin-top: 16px;
+    padding: 12px;
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    max-height: 220px;
+    overflow: auto;
+    font-size: 12px;
+    color: #c8d3e6;
+  }
+</style>
+</head>
+<body>
+  <h1>RSL Video Decode &amp; VA-API Testbed</h1>
+  <div class="sub">Verifies H.264 &amp; VP9 HTML5 <code>&lt;video&gt;</code> decode, frame delivery, non-black pixel output, and WebCodecs hardware acceleration probes.</div>
+
+  <div class="toolbar">
+    <button id="btnRun">Run All Tests</button>
+    <button id="btnStop" class="secondary">Stop</button>
+    <span id="statusText" class="sub" style="margin:0">Idle</span>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>H.264 Decode (&lt;video&gt; MP4) <span id="badgeH264" class="badge">IDLE</span></h2>
+      <video id="vidH264" muted playsinline loop crossorigin="anonymous"></video>
+      <div id="statsH264" class="stats">Waiting...</div>
+    </div>
+
+    <div class="card">
+      <h2>VP9 Decode (&lt;video&gt; WebM) <span id="badgeVp9" class="badge">IDLE</span></h2>
+      <video id="vidVp9" muted playsinline loop crossorigin="anonymous"></video>
+      <div id="statsVp9" class="stats">Waiting...</div>
+    </div>
+
+    <div class="card">
+      <h2>WebCodecs HW Probe &amp; Loopback <span id="badgeWc" class="badge">IDLE</span></h2>
+      <canvas id="wcCanvas" width="320" height="180"></canvas>
+      <div id="statsWc" class="stats">Waiting...</div>
+    </div>
+  </div>
+
+  <pre id="log"></pre>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const autorun = qs.get("autorun") === "1";
+  const durationSec = Math.max(2, Math.min(60, parseInt(qs.get("duration") || "6", 10) || 6));
+
+  const logEl = document.getElementById("log");
+  const statusEl = document.getElementById("statusText");
+  const probeCanvas = document.createElement("canvas");
+  probeCanvas.width = 64;
+  probeCanvas.height = 36;
+  const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
+
+  let activeTimers = [];
+
+  function log(msg) {
+    const ts = new Date().toISOString().slice(11, 23);
+    logEl.textContent += `[${ts}] ${msg}\n`;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function setBadge(id, text, cls) {
+    const el = document.getElementById(id);
+    el.textContent = text;
+    el.className = "badge" + (cls ? " " + cls : "");
+  }
+
+  async function postReport(payload) {
+    try {
+      await fetch("/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (_) {}
+  }
+
+  function sampleNonBlackLuma(source) {
+    try {
+      probeCtx.drawImage(source, 0, 0, probeCanvas.width, probeCanvas.height);
+      const data = probeCtx.getImageData(0, 0, probeCanvas.width, probeCanvas.height).data;
+      let sum = 0;
+      let nonZero = 0;
+      const pixels = probeCanvas.width * probeCanvas.height;
+      for (let i = 0; i < data.length; i += 4) {
+        const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        sum += y;
+        if (y > 8) nonZero++;
+      }
+      return { meanLuma: +(sum / pixels).toFixed(1), nonBlackRatio: +(nonZero / pixels).toFixed(3) };
+    } catch (e) {
+      return { meanLuma: 0, nonBlackRatio: 0, error: String(e) };
+    }
+  }
+
+  async function testVideoElement(videoId, badgeId, statsId, url, label) {
+    const video = document.getElementById(videoId);
+    const statsEl = document.getElementById(statsId);
+    setBadge(badgeId, "RUNNING", "warn");
+    statsEl.textContent = `Loading ${url}...`;
+
+    const result = {
+      status: "fail",
+      codec: label,
+      width: 0,
+      height: 0,
+      rvfcFrames: 0,
+      totalVideoFrames: 0,
+      droppedVideoFrames: 0,
+      fps: 0,
+      meanLuma: 0,
+      nonBlackRatio: 0,
+      error: null,
+    };
+
+    try {
+      video.src = url + "?t=" + Date.now();
+      video.load();
+      await new Promise((resolve, reject) => {
+        const onCanPlay = () => { cleanup(); resolve(); };
+        const onErr = () => {
+          cleanup();
+          reject(new Error(video.error ? `MediaError(${video.error.code}): ${video.error.message}` : "video load error"));
+        };
+        const t = setTimeout(() => { cleanup(); reject(new Error("timeout waiting for canplay")); }, 10000);
+        function cleanup() {
+          clearTimeout(t);
+          video.removeEventListener("canplay", onCanPlay);
+          video.removeEventListener("error", onErr);
+        }
+        video.addEventListener("canplay", onCanPlay);
+        video.addEventListener("error", onErr);
+      });
+
+      await video.play();
+      const t0 = performance.now();
+      let rvfcCount = 0;
+      let running = true;
+
+      if (typeof video.requestVideoFrameCallback === "function") {
+        const onFrame = () => {
+          if (!running) return;
+          rvfcCount++;
+          video.requestVideoFrameCallback(onFrame);
+        };
+        video.requestVideoFrameCallback(onFrame);
+      }
+
+      const poll = setInterval(() => {
+        const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+        const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+        const total = q.totalVideoFrames || rvfcCount;
+        const dropped = q.droppedVideoFrames || 0;
+        statsEl.textContent =
+          `Res: ${video.videoWidth}x${video.videoHeight}\n` +
+          `Frames: ${total} (rVFC: ${rvfcCount}, dropped: ${dropped})\n` +
+          `FPS: ${(total / elapsed).toFixed(1)} | Time: ${video.currentTime.toFixed(2)}s`;
+      }, 250);
+      activeTimers.push(poll);
+
+      await new Promise((r) => setTimeout(r, durationSec * 1000));
+      running = false;
+      clearInterval(poll);
+
+      const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+      const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+      const pix = sampleNonBlackLuma(video);
+
+      result.width = video.videoWidth;
+      result.height = video.videoHeight;
+      result.rvfcFrames = rvfcCount;
+      result.totalVideoFrames = q.totalVideoFrames || rvfcCount;
+      result.droppedVideoFrames = q.droppedVideoFrames || 0;
+      result.fps = +(result.totalVideoFrames / elapsed).toFixed(1);
+      result.meanLuma = pix.meanLuma;
+      result.nonBlackRatio = pix.nonBlackRatio;
+
+      const ok = result.width > 0 && result.height > 0 && result.totalVideoFrames >= 10 && result.nonBlackRatio > 0.1;
+      result.status = ok ? "ok" : "fail";
+      if (!ok) {
+        result.error = `insufficient decoded frames (${result.totalVideoFrames}) or black output (nonBlack=${result.nonBlackRatio})`;
+      }
+      setBadge(badgeId, ok ? "PASS" : "FAIL", ok ? "ok" : "err");
+      statsEl.textContent =
+        `Res: ${result.width}x${result.height}\n` +
+        `Frames: ${result.totalVideoFrames} (rVFC: ${result.rvfcFrames}, dropped: ${result.droppedVideoFrames})\n` +
+        `FPS: ${result.fps} | Luma: ${result.meanLuma} | Non-black: ${(result.nonBlackRatio * 100).toFixed(1)}%`;
+      log(`${label}: ${result.status.toUpperCase()} (${result.width}x${result.height}, ${result.totalVideoFrames} frames, ${result.fps} fps, nonBlack=${result.nonBlackRatio})`);
+    } catch (err) {
+      result.error = String(err);
+      setBadge(badgeId, "FAIL", "err");
+      statsEl.textContent = `ERROR: ${result.error}`;
+      log(`${label}: FAIL - ${result.error}`);
+    } finally {
+      video.pause();
+    }
+    return result;
+  }
+
+  async function testWebCodecs() {
+    const statsEl = document.getElementById("statsWc");
+    const canvas = document.getElementById("wcCanvas");
+    const ctx = canvas.getContext("2d");
+    setBadge("badgeWc", "RUNNING", "warn");
+
+    const result = {
+      status: "fail",
+      available: typeof VideoDecoder !== "undefined" && typeof VideoEncoder !== "undefined",
+      h264DecodeHw: false,
+      vp9DecodeHw: false,
+      h264EncodeHw: false,
+      loopbackDecodedFrames: 0,
+      loopbackNonBlackRatio: 0,
+      error: null,
+    };
+
+    if (!result.available) {
+      result.error = "WebCodecs API not available";
+      setBadge("badgeWc", "SKIP", "warn");
+      statsEl.textContent = result.error;
+      return result;
+    }
+
+    try {
+      const h264Dec = await VideoDecoder.isConfigSupported({
+        codec: "avc1.640028",
+        codedWidth: 1280,
+        codedHeight: 720,
+        hardwareAcceleration: "prefer-hardware",
+      });
+      const vp9Dec = await VideoDecoder.isConfigSupported({
+        codec: "vp09.00.10.08",
+        codedWidth: 1280,
+        codedHeight: 720,
+        hardwareAcceleration: "prefer-hardware",
+      });
+      const h264Enc = await VideoEncoder.isConfigSupported({
+        codec: "avc1.42001f",
+        width: 320,
+        height: 180,
+        bitrate: 500_000,
+        framerate: 30,
+        hardwareAcceleration: "prefer-hardware",
+      });
+      result.h264DecodeHw = Boolean(h264Dec.supported);
+      result.vp9DecodeHw = Boolean(vp9Dec.supported);
+      result.h264EncodeHw = Boolean(h264Enc.supported);
+
+      // Run a live 15-frame WebCodecs H.264 encode -> decode loopback onto wcCanvas
+      const chunks = [];
+      let decConfig = null;
+      const encoder = new VideoEncoder({
+        output: (chunk, meta) => {
+          if (meta && meta.decoderConfig && !decConfig) {
+            decConfig = meta.decoderConfig;
+          }
+          chunks.push(chunk);
+        },
+        error: (e) => { throw e; },
+      });
+      const encAccel = result.h264EncodeHw ? "prefer-hardware" : "no-preference";
+      const decAccel = result.h264DecodeHw ? "prefer-hardware" : "no-preference";
+      result.encodeAccel = encAccel;
+      result.decodeAccel = decAccel;
+      encoder.configure({
+        codec: "avc1.42001f",
+        width: 320,
+        height: 180,
+        bitrate: 600_000,
+        framerate: 30,
+        avc: { format: "annexb" },
+        hardwareAcceleration: encAccel,
+      });
+
+      for (let i = 0; i < 15; i++) {
+        ctx.fillStyle = `hsl(${(i * 24) % 360}, 80%, 50%)`;
+        ctx.fillRect(0, 0, 320, 180);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(20 + i * 16, 40, 60, 100);
+        const frame = new VideoFrame(canvas, { timestamp: i * 33_333 });
+        encoder.encode(frame, { keyFrame: i === 0 });
+        frame.close();
+      }
+      await encoder.flush();
+      encoder.close();
+
+      let decoded = 0;
+      let lastPix = { meanLuma: 0, nonBlackRatio: 0 };
+      const decoder = new VideoDecoder({
+        output: (frame) => {
+          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          lastPix = sampleNonBlackLuma(canvas);
+          decoded++;
+          frame.close();
+        },
+        error: (e) => { throw e; },
+      });
+      decoder.configure({
+        codec: (decConfig && decConfig.codec) || "avc1.42001f",
+        codedWidth: 320,
+        codedHeight: 180,
+        hardwareAcceleration: decAccel,
+      });
+      for (const chunk of chunks) {
+        decoder.decode(chunk);
+      }
+      await decoder.flush();
+      decoder.close();
+
+      result.loopbackDecodedFrames = decoded;
+      result.loopbackNonBlackRatio = lastPix.nonBlackRatio;
+      const ok = decoded >= 10 && lastPix.nonBlackRatio > 0.1;
+      result.status = ok ? "ok" : "fail";
+      setBadge("badgeWc", ok ? "PASS" : "FAIL", ok ? "ok" : "err");
+      statsEl.textContent =
+        `HW Config Support: H.264 dec=${result.h264DecodeHw}, VP9 dec=${result.vp9DecodeHw}, H.264 enc=${result.h264EncodeHw}\n` +
+        `Loopback: ${chunks.length} encoded -> ${decoded} decoded frames\n` +
+        `Non-black: ${(lastPix.nonBlackRatio * 100).toFixed(1)}% (luma=${lastPix.meanLuma})`;
+      log(`WebCodecs: ${result.status.toUpperCase()} (h264Dec=${result.h264DecodeHw}, vp9Dec=${result.vp9DecodeHw}, h264Enc=${result.h264EncodeHw}, loopback=${decoded}f)`);
+    } catch (err) {
+      result.error = String(err);
+      setBadge("badgeWc", "FAIL", "err");
+      statsEl.textContent = `ERROR: ${result.error}`;
+      log(`WebCodecs: FAIL - ${result.error}`);
+    }
+    return result;
+  }
+
+  async function runAll() {
+    statusEl.textContent = `Running (${durationSec}s per video)...`;
+    logEl.textContent = "";
+    log(`Starting RSL Video Decode Testbed (duration=${durationSec}s, ua=${navigator.userAgent})`);
+    await postReport({ phase: "start", durationSec });
+
+    const [h264, vp9] = await Promise.all([
+      testVideoElement("vidH264", "badgeH264", "statsH264", "/samples/h264.mp4", "H.264"),
+      testVideoElement("vidVp9", "badgeVp9", "statsVp9", "/samples/vp9.webm", "VP9"),
+    ]);
+    const webcodecs = await testWebCodecs();
+
+    const allOk = h264.status === "ok" && vp9.status === "ok" && webcodecs.status === "ok";
+    statusEl.textContent = allOk ? "ALL PASS" : "FAILURES DETECTED";
+    await postReport({ phase: "complete", h264, vp9, webcodecs });
+  }
+
+  document.getElementById("btnRun").addEventListener("click", runAll);
+  document.getElementById("btnStop").addEventListener("click", () => {
+    for (const t of activeTimers) clearInterval(t);
+    activeTimers = [];
+    document.getElementById("vidH264").pause();
+    document.getElementById("vidVp9").pause();
+    statusEl.textContent = "Stopped";
+  });
+
+  if (autorun) {
+    window.addEventListener("load", () => { runAll(); });
+  }
+})();
+</script>
+</body>
+</html>

@@ -152,6 +152,18 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
             }
         }
     }
+    if features.gpu_3d
+        && !any_exists(&[
+            "/usr/lib/x86_64-linux-gnu/libva-drm.so.2",
+            "/usr/lib64/libva-drm.so.2",
+            "/usr/lib/libva-drm.so.2",
+        ])
+    {
+        match pm {
+            PkgManager::Apt => pkgs.extend_from_slice(&["libva2", "libva-drm2"]),
+            PkgManager::Apk | PkgManager::Dnf => pkgs.push("libva"),
+        }
+    }
     if features.docker && !any_exists(&["/usr/bin/dockerd", "/usr/sbin/dockerd"]) {
         match pm {
             PkgManager::Apt => pkgs.push("docker.io"),

@@ -217,6 +217,7 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
     };
 
     maybe_self_update_from_host();
+    maybe_sync_vaapi_driver_from_host();
 
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     if let Some(spec) = user::parse_cmdline_user(&cmdline) {
@@ -792,7 +793,10 @@ fn main() -> std::io::Result<()> {
 
 const HOST_AGENT_CANDIDATE: &str = "/mnt/boot/system/data/rsl/rsl-agent";
 const GUEST_AGENT_PATH: &str = "/sbin/rsl-agent";
+const HOST_VAAPI_DRIVER_CANDIDATE: &str = "/mnt/boot/system/data/rsl/rsl_drv_video.so";
+const GUEST_VAAPI_DRIVER_PATH: &str = "/usr/local/lib/rsl-dri/rsl_drv_video.so";
 const MIN_AGENT_ELF_BYTES: u64 = 64 * 1024;
+const MIN_VAAPI_SO_BYTES: u64 = 32 * 1024;
 const MAX_AGENT_ELF_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Copy `host_bin` atomically over `guest_bin` if `host_bin` is a valid ELF64 Linux binary
@@ -861,6 +865,71 @@ fn maybe_self_update_from_host() {
 
 #[cfg(not(target_os = "linux"))]
 fn maybe_self_update_from_host() {}
+
+/// Copy `host_so` atomically to `guest_so` if it is a valid ELF64 x86_64 shared object
+/// (`ET_DYN`) whose contents differ from `guest_so`.
+fn sync_vaapi_driver(host_so: &Path, guest_so: &Path) -> std::io::Result<bool> {
+    let meta = fs::metadata(host_so)?;
+    if !meta.is_file() || meta.len() < MIN_VAAPI_SO_BYTES || meta.len() > MAX_AGENT_ELF_BYTES {
+        return Ok(false);
+    }
+    let host_bytes = fs::read(host_so)?;
+    // Verify ELF64 little-endian x86_64 ET_DYN shared object (e_type=3, e_machine=0x3e).
+    if host_bytes.len() < 20
+        || &host_bytes[0..4] != b"\x7fELF"
+        || host_bytes[4] != 2
+        || host_bytes[5] != 1
+        || u16::from_le_bytes([host_bytes[16], host_bytes[17]]) != 3
+        || u16::from_le_bytes([host_bytes[18], host_bytes[19]]) != 0x3e
+    {
+        return Ok(false);
+    }
+    if let Ok(cur_bytes) = fs::read(guest_so)
+        && cur_bytes == host_bytes
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = guest_so.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = guest_so.with_extension("so.new");
+    let _ = fs::remove_file(&tmp_path);
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)?;
+        f.write_all(&host_bytes)?;
+        f.sync_all()?;
+        f.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    fs::rename(&tmp_path, guest_so)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_sync_vaapi_driver_from_host() {
+    let host_so = Path::new(HOST_VAAPI_DRIVER_CANDIDATE);
+    let guest_so = Path::new(GUEST_VAAPI_DRIVER_PATH);
+    match sync_vaapi_driver(host_so, guest_so) {
+        Ok(true) => {
+            eprintln!("rsl-agent: deployed {GUEST_VAAPI_DRIVER_PATH} from host .hpkg");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("rsl-agent: VA-API driver sync skipped: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_sync_vaapi_driver_from_host() {}
 
 #[cfg(target_os = "linux")]
 fn systemd_enabled() -> bool {
@@ -1141,6 +1210,36 @@ mod tests {
         assert!(sync_agent_binary(&host, &guest).unwrap());
         assert_eq!(fs::read(&guest).unwrap(), elf);
         assert!(!sync_agent_binary(&host, &guest).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sync_vaapi_driver_validates_et_dyn_and_updates() {
+        let dir = std::env::temp_dir().join(format!("rsl-vaapi-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("rsl_drv_video.so");
+        let guest = dir.join("dri/rsl_drv_video.so");
+
+        // Reject ET_EXEC (e_type = 2)
+        let mut elf = vec![0u8; 40 * 1024];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&0x003eu16.to_le_bytes()); // EM_X86_64
+        fs::write(&host, &elf).unwrap();
+        assert!(!super::sync_vaapi_driver(&host, &guest).unwrap());
+        assert!(!guest.exists());
+
+        // Accept ET_DYN (e_type = 3)
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        fs::write(&host, &elf).unwrap();
+        assert!(super::sync_vaapi_driver(&host, &guest).unwrap());
+        assert_eq!(fs::read(&guest).unwrap(), elf);
+        // Second sync is a no-op
+        assert!(!super::sync_vaapi_driver(&host, &guest).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }
