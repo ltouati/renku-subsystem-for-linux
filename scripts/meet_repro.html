@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RSL Meet Media Repro (Webcam + Mic + Screen Share)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --card: #181c26;
+      --border: #2a3142;
+      --text: #e6ebf5;
+      --muted: #8b95ab;
+      --ok: #2ecc71;
+      --warn: #f1c40f;
+      --err: #e74c3c;
+      --accent: #4c8bf5;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.danger { border-color: var(--err); color: #ff9c92; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #252b3b;
+      color: var(--muted);
+    }
+    .badge.ok { background: rgba(46, 204, 113, 0.18); color: var(--ok); }
+    .badge.err { background: rgba(231, 76, 60, 0.2); color: var(--err); }
+    .badge.run { background: rgba(241, 196, 15, 0.18); color: var(--warn); }
+    video {
+      width: 100%;
+      height: 190px;
+      background: #000;
+      border-radius: 6px;
+      object-fit: contain;
+    }
+    .stats {
+      margin-top: 8px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .meter-wrap {
+      width: 100%;
+      height: 18px;
+      background: #0a0c11;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+      margin: 10px 0;
+    }
+    .meter-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #2ecc71, #f1c40f, #e74c3c);
+      transition: width 60ms linear;
+    }
+    pre#log {
+      background: #0a0c11;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      height: 220px;
+      overflow: auto;
+      font-size: 12px;
+      line-height: 1.45;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <h1>RSL Meet Media Repro</h1>
+  <div class="sub">
+    Exercises Webcam (<code>getUserMedia</code> video), Microphone (<code>getUserMedia</code> audio + WebAudio + WebRTC loopback),
+    and Screen Sharing (<code>getDisplayMedia</code>) independently or simultaneously.
+  </div>
+
+  <div class="toolbar">
+    <button class="primary" id="btnAll">Run Meet Stress (Cam + Mic + Screen + WebRTC)</button>
+    <button id="btnCam">Start Webcam</button>
+    <button id="btnMic">Start Microphone</button>
+    <button id="btnScreen">Start Screen Share</button>
+    <button id="btnRtc">Start WebRTC Loopback</button>
+    <button id="btnDevices">List Devices</button>
+    <button class="danger" id="btnStop">Stop All</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Webcam <span class="badge" id="camBadge">IDLE</span></h2>
+      <video id="camVideo" autoplay playsinline muted></video>
+      <div class="stats" id="camStats">Not started</div>
+    </div>
+
+    <div class="card">
+      <h2>Microphone + WebRTC Audio <span class="badge" id="micBadge">IDLE</span></h2>
+      <div class="meter-wrap"><div class="meter-bar" id="micMeter"></div></div>
+      <audio id="rtcAudio" autoplay controls style="width: 100%; margin-top: 6px;"></audio>
+      <div class="stats" id="micStats">Not started</div>
+    </div>
+
+    <div class="card">
+      <h2>Screen Share <span class="badge" id="screenBadge">IDLE</span></h2>
+      <video id="screenVideo" autoplay playsinline muted></video>
+      <div class="stats" id="screenStats">Not started</div>
+    </div>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script>
+    const state = {
+      camStream: null,
+      micStream: null,
+      screenStream: null,
+      audioCtx: null,
+      analyser: null,
+      pc1: null,
+      pc2: null,
+      timers: [],
+      results: {
+        devices: null,
+        webcam: { status: "idle", frames: 0, nonBlackFrames: 0, width: 0, height: 0, error: null },
+        mic: { status: "idle", samples: 0, peak: 0, rms: 0, sampleRate: 0, error: null },
+        screen: { status: "idle", frames: 0, nonBlackFrames: 0, width: 0, height: 0, error: null },
+        webrtc: { status: "idle", iceState: "new", audioBytesSent: 0, audioBytesRecv: 0, error: null },
+      },
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const logEl = $("log");
+
+    function log(msg) {
+      const ts = new Date().toISOString().slice(11, 23);
+      const line = `[${ts}] ${msg}`;
+      console.log(line);
+      logEl.textContent += line + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setBadge(id, text, cls) {
+      const el = $(id);
+      el.textContent = text;
+      el.className = "badge" + (cls ? " " + cls : "");
+    }
+
+    async function reportToHarness(phase) {
+      window.__MEET_REPRO_RESULT__ = { phase, ...state.results };
+      try {
+        await fetch("/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(window.__MEET_REPRO_RESULT__),
+        });
+      } catch (_) {
+        // Running standalone without test_meet_repro.py server.
+      }
+    }
+
+    async function listDevices() {
+      try {
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        state.results.devices = devs.map((d) => ({ kind: d.kind, label: d.label, id: d.deviceId.slice(0, 12) }));
+        log(`enumerateDevices: ${devs.length} device(s): ` +
+          devs.map((d) => `${d.kind}(${d.label || "unlabeled"})`).join(", "));
+        return devs;
+      } catch (err) {
+        log(`enumerateDevices ERROR: ${err.name}: ${err.message}`);
+        return [];
+      }
+    }
+
+    function monitorVideo(videoEl, statsEl, badgeId, bucket, label) {
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const timer = setInterval(() => {
+        if (!videoEl.srcObject) return;
+        const w = videoEl.videoWidth || 0;
+        const h = videoEl.videoHeight || 0;
+        if (w === 0 || h === 0) return;
+        bucket.width = w;
+        bucket.height = h;
+        bucket.frames += 1;
+        canvas.width = Math.min(w, 64);
+        canvas.height = Math.min(h, 48);
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          sum += data[i] + data[i + 1] + data[i + 2];
+        }
+        const avg = sum / (canvas.width * canvas.height * 3);
+        if (avg > 1.0) {
+          bucket.nonBlackFrames += 1;
+          if (bucket.status !== "ok") {
+            bucket.status = "ok";
+            setBadge(badgeId, "OK", "ok");
+            log(`${label}: live non-black video (${w}x${h}, avgLuma=${avg.toFixed(1)})`);
+          }
+        }
+        statsEl.textContent =
+          `Resolution: ${w}x${h} | Samples: ${bucket.frames} | Non-black: ${bucket.nonBlackFrames} | AvgLuma: ${avg.toFixed(1)}`;
+      }, 250);
+      state.timers.push(timer);
+    }
+
+    async function startWebcam() {
+      setBadge("camBadge", "STARTING", "run");
+      state.results.webcam.status = "starting";
+      state.results.webcam.error = null;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+          audio: false,
+        });
+        state.camStream = stream;
+        const track = stream.getVideoTracks()[0];
+        log(`Webcam opened: label="${track.label}" settings=${JSON.stringify(track.getSettings())}`);
+        track.addEventListener("ended", () => {
+          log("Webcam track ENDED unexpectedly!");
+          setBadge("camBadge", "ENDED", "err");
+          state.results.webcam.status = "ended";
+        });
+        const v = $("camVideo");
+        v.srcObject = stream;
+        await v.play();
+        monitorVideo(v, $("camStats"), "camBadge", state.results.webcam, "Webcam");
+      } catch (err) {
+        state.results.webcam.status = "error";
+        state.results.webcam.error = `${err.name}: ${err.message}`;
+        setBadge("camBadge", "ERROR", "err");
+        $("camStats").textContent = state.results.webcam.error;
+        log(`Webcam ERROR: ${state.results.webcam.error}`);
+      }
+    }
+
+    async function startMic() {
+      setBadge("micBadge", "STARTING", "run");
+      state.results.mic.status = "starting";
+      state.results.mic.error = null;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+        state.micStream = stream;
+        const track = stream.getAudioTracks()[0];
+        log(`Microphone opened: label="${track.label}" settings=${JSON.stringify(track.getSettings())}`);
+        track.addEventListener("ended", () => {
+          log("Microphone track ENDED unexpectedly!");
+          setBadge("micBadge", "ENDED", "err");
+          state.results.mic.status = "ended";
+        });
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx();
+        await ctx.resume();
+        state.audioCtx = ctx;
+        state.results.mic.sampleRate = ctx.sampleRate;
+
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+        state.analyser = analyser;
+
+        const buf = new Float32Array(analyser.fftSize);
+        const timer = setInterval(() => {
+          if (!state.analyser) return;
+          analyser.getFloatTimeDomainData(buf);
+          let sumSq = 0;
+          let peak = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const a = Math.abs(buf[i]);
+            if (a > peak) peak = a;
+            sumSq += buf[i] * buf[i];
+          }
+          const rms = Math.sqrt(sumSq / buf.length);
+          state.results.mic.samples += 1;
+          state.results.mic.peak = Math.max(state.results.mic.peak, peak);
+          state.results.mic.rms = rms;
+          if (state.results.mic.status !== "ok") {
+            state.results.mic.status = "ok";
+            setBadge("micBadge", "OK", "ok");
+          }
+          const pct = Math.min(100, Math.round(rms * 400));
+          $("micMeter").style.width = pct + "%";
+          $("micStats").textContent =
+            `Rate: ${ctx.sampleRate} Hz | State: ${ctx.state} | RMS: ${rms.toFixed(4)} | Peak: ${state.results.mic.peak.toFixed(4)} | Polls: ${state.results.mic.samples}`;
+        }, 120);
+        state.timers.push(timer);
+      } catch (err) {
+        state.results.mic.status = "error";
+        state.results.mic.error = `${err.name}: ${err.message}`;
+        setBadge("micBadge", "ERROR", "err");
+        $("micStats").textContent = state.results.mic.error;
+        log(`Microphone ERROR: ${state.results.mic.error}`);
+      }
+    }
+
+    async function startScreen() {
+      setBadge("screenBadge", "STARTING", "run");
+      state.results.screen.status = "starting";
+      state.results.screen.error = null;
+      try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 15 } },
+          audio: false,
+        });
+        state.screenStream = stream;
+        const track = stream.getVideoTracks()[0];
+        log(`Screen share opened: label="${track.label}" settings=${JSON.stringify(track.getSettings())}`);
+        track.addEventListener("ended", () => {
+          log("Screen share track ENDED");
+          setBadge("screenBadge", "ENDED", "err");
+          state.results.screen.status = "ended";
+        });
+        const v = $("screenVideo");
+        v.srcObject = stream;
+        await v.play();
+        monitorVideo(v, $("screenStats"), "screenBadge", state.results.screen, "ScreenShare");
+      } catch (err) {
+        state.results.screen.status = "error";
+        state.results.screen.error = `${err.name}: ${err.message}`;
+        setBadge("screenBadge", "ERROR", "err");
+        $("screenStats").textContent = state.results.screen.error;
+        log(`ScreenShare ERROR: ${state.results.screen.error}`);
+      }
+    }
+
+    async function startWebRtcLoopback() {
+      state.results.webrtc.status = "starting";
+      state.results.webrtc.error = null;
+      try {
+        const pc1 = new RTCPeerConnection();
+        const pc2 = new RTCPeerConnection();
+        state.pc1 = pc1;
+        state.pc2 = pc2;
+
+        pc1.onicecandidate = (e) => e.candidate && pc2.addIceCandidate(e.candidate);
+        pc2.onicecandidate = (e) => e.candidate && pc1.addIceCandidate(e.candidate);
+        pc1.oniceconnectionstatechange = () => {
+          state.results.webrtc.iceState = pc1.iceConnectionState;
+          log(`WebRTC ICE state: ${pc1.iceConnectionState}`);
+        };
+        pc2.ontrack = (e) => {
+          if (e.track.kind === "audio") {
+            $("rtcAudio").srcObject = e.streams[0];
+            $("rtcAudio").play().catch(() => {});
+            log("WebRTC remote audio track attached (loopback playback active)");
+          }
+        };
+
+        for (const s of [state.micStream, state.camStream, state.screenStream]) {
+          if (!s) continue;
+          for (const t of s.getTracks()) {
+            pc1.addTrack(t, s);
+          }
+        }
+
+        const offer = await pc1.createOffer();
+        await pc1.setLocalDescription(offer);
+        await pc2.setRemoteDescription(offer);
+        const answer = await pc2.createAnswer();
+        await pc2.setLocalDescription(answer);
+        await pc1.setRemoteDescription(answer);
+
+        state.results.webrtc.status = "ok";
+        log("WebRTC loopback established (stresses ThreadPoolAudio + video encoders)");
+
+        const timer = setInterval(async () => {
+          if (!state.pc1 || !state.pc2) return;
+          const s1 = await pc1.getStats();
+          const s2 = await pc2.getStats();
+          s1.forEach((r) => {
+            if (r.type === "outbound-rtp" && r.kind === "audio") {
+              state.results.webrtc.audioBytesSent = r.bytesSent || 0;
+            }
+          });
+          s2.forEach((r) => {
+            if (r.type === "inbound-rtp" && r.kind === "audio") {
+              state.results.webrtc.audioBytesRecv = r.bytesReceived || 0;
+            }
+          });
+        }, 500);
+        state.timers.push(timer);
+      } catch (err) {
+        state.results.webrtc.status = "error";
+        state.results.webrtc.error = `${err.name}: ${err.message}`;
+        log(`WebRTC ERROR: ${state.results.webrtc.error}`);
+      }
+    }
+
+    function stopAll() {
+      for (const t of state.timers) clearInterval(t);
+      state.timers = [];
+      for (const s of [state.camStream, state.micStream, state.screenStream]) {
+        if (s) s.getTracks().forEach((t) => t.stop());
+      }
+      state.camStream = state.micStream = state.screenStream = null;
+      if (state.pc1) { state.pc1.close(); state.pc1 = null; }
+      if (state.pc2) { state.pc2.close(); state.pc2 = null; }
+      if (state.audioCtx) { state.audioCtx.close().catch(() => {}); state.audioCtx = null; }
+      state.analyser = null;
+      $("camVideo").srcObject = null;
+      $("screenVideo").srcObject = null;
+      $("rtcAudio").srcObject = null;
+      $("micMeter").style.width = "0%";
+      setBadge("camBadge", "IDLE", "");
+      setBadge("micBadge", "IDLE", "");
+      setBadge("screenBadge", "IDLE", "");
+      log("Stopped all streams and WebRTC connections.");
+    }
+
+    async function runMeetStress({ includeScreen = true, durationSec = 0 } = {}) {
+      stopAll();
+      await listDevices();
+      await startWebcam();
+      await startMic();
+      if (includeScreen) {
+        await startScreen();
+      }
+      await startWebRtcLoopback();
+      await reportToHarness("started");
+      if (durationSec > 0) {
+        log(`Meet stress running for ${durationSec}s...`);
+        const endAt = Date.now() + durationSec * 1000;
+        const hb = setInterval(async () => {
+          const left = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+          if (Date.now() >= endAt) {
+            clearInterval(hb);
+            await reportToHarness("complete");
+            log("Meet stress complete: " + JSON.stringify(state.results));
+            document.title = "MEET_REPRO_DONE";
+          } else {
+            await reportToHarness(`running(${left}s)`);
+          }
+        }, 3000);
+        state.timers.push(hb);
+      }
+    }
+
+    $("btnDevices").onclick = listDevices;
+    $("btnCam").onclick = startWebcam;
+    $("btnMic").onclick = startMic;
+    $("btnScreen").onclick = startScreen;
+    $("btnRtc").onclick = startWebRtcLoopback;
+    $("btnStop").onclick = stopAll;
+    $("btnAll").onclick = () => runMeetStress({ includeScreen: true, durationSec: 0 });
+
+    const params = new URLSearchParams(location.search);
+    if (params.get("autorun") === "1") {
+      const includeScreen = params.get("screen") !== "0";
+      const durationSec = Math.max(1, parseInt(params.get("duration") || "10", 10));
+      window.addEventListener("load", () => runMeetStress({ includeScreen, durationSec }));
+    }
+  </script>
+</body>
+</html>
