@@ -29,6 +29,7 @@ pub const TAG_GUI_WINDOW_DESTROY: u8 = 0x05;
 pub const TAG_GUI_CLIPBOARD_SET: u8 = 0x06;
 pub const TAG_GUI_WINDOW_FRAME_SHM: u8 = 0x07;
 pub const TAG_GUI_WINDOW_ICON: u8 = 0x08;
+pub const TAG_GUI_WINDOW_FRAME_DMABUF: u8 = 0x09;
 
 pub const TAG_GUI_HELLO_ACK: u8 = 0x81;
 pub const TAG_GUI_WINDOW_CONFIGURE: u8 = 0x82;
@@ -43,6 +44,7 @@ pub const TAG_GUI_CLIPBOARD_UPDATE: u8 = 0x8A;
 pub const TAG_GUI_KEYMAP: u8 = 0x8B;
 pub const TAG_GUI_FRAME_ACK: u8 = 0x8C;
 pub const TAG_GUI_FILE_DROP: u8 = 0x8D;
+pub const TAG_GUI_DMABUF_CAP: u8 = 0x8E;
 
 /// Linux input-event-codes button constants used in `PointerButton`.
 pub const BTN_LEFT: u32 = 0x110;
@@ -103,6 +105,17 @@ pub enum GuiGuestMsg {
         window_id: u32,
         app_id: String,
         png_bytes: Vec<u8>,
+    },
+    /// Zero-readback VirtIO-GPU Venus DMA-BUF frame (`res_id` exported on host GPU).
+    WindowFrameDmabuf {
+        window_id: u32,
+        res_id: u32,
+        buf_width: u32,
+        buf_height: u32,
+        stride: u32,
+        drm_format: u32,
+        flags: u32,
+        seq: u32,
     },
 }
 
@@ -173,6 +186,10 @@ pub enum GuiHostMsg {
         x: f32,
         y: f32,
         uris: String,
+    },
+    /// Host advertises zero-readback Venus DMA-BUF hardware underlay support.
+    DmabufCap {
+        enabled: bool,
     },
 }
 
@@ -454,6 +471,42 @@ pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
             push_u32(&mut out, png_bytes.len() as u32);
             out.extend_from_slice(png_bytes);
         }
+        GuiGuestMsg::WindowFrameDmabuf {
+            window_id,
+            res_id,
+            buf_width,
+            buf_height,
+            stride,
+            drm_format,
+            flags,
+            seq,
+        } => {
+            if *res_id == 0 {
+                return Err(invalid_data("dmabuf res_id must be non-zero"));
+            }
+            let expected_bytes = (*stride as usize)
+                .checked_mul(*buf_height as usize)
+                .ok_or_else(|| invalid_data("dmabuf frame byte count overflow"))?;
+            validate_frame_geometry(FrameGeometry {
+                buf_width: *buf_width,
+                buf_height: *buf_height,
+                damage_x: 0,
+                damage_y: 0,
+                damage_w: *buf_width,
+                damage_h: *buf_height,
+                stride: *stride,
+                pixel_len: expected_bytes,
+            })?;
+            out.push(TAG_GUI_WINDOW_FRAME_DMABUF);
+            push_u32(&mut out, *window_id);
+            push_u32(&mut out, *res_id);
+            push_u32(&mut out, *buf_width);
+            push_u32(&mut out, *buf_height);
+            push_u32(&mut out, *stride);
+            push_u32(&mut out, *drm_format);
+            push_u32(&mut out, *flags);
+            push_u32(&mut out, *seq);
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -586,6 +639,42 @@ pub fn decode_guest_msg(payload: &[u8]) -> io::Result<GuiGuestMsg> {
                 png_bytes,
             }
         }
+        TAG_GUI_WINDOW_FRAME_DMABUF => {
+            let window_id = r.read_u32()?;
+            let res_id = r.read_u32()?;
+            let buf_width = r.read_u32()?;
+            let buf_height = r.read_u32()?;
+            let stride = r.read_u32()?;
+            let drm_format = r.read_u32()?;
+            let flags = r.read_u32()?;
+            let seq = r.read_u32()?;
+            if res_id == 0 {
+                return Err(invalid_data("dmabuf res_id must be non-zero"));
+            }
+            let expected_bytes = (stride as usize)
+                .checked_mul(buf_height as usize)
+                .ok_or_else(|| invalid_data("dmabuf frame byte count overflow"))?;
+            validate_frame_geometry(FrameGeometry {
+                buf_width,
+                buf_height,
+                damage_x: 0,
+                damage_y: 0,
+                damage_w: buf_width,
+                damage_h: buf_height,
+                stride,
+                pixel_len: expected_bytes,
+            })?;
+            GuiGuestMsg::WindowFrameDmabuf {
+                window_id,
+                res_id,
+                buf_width,
+                buf_height,
+                stride,
+                drm_format,
+                flags,
+                seq,
+            }
+        }
         _ => return Err(invalid_data(format!("unknown gui guest tag {tag:#x}"))),
     };
     r.ensure_eof()?;
@@ -697,6 +786,10 @@ pub fn encode_host_msg(msg: &GuiHostMsg) -> io::Result<Vec<u8>> {
             push_f32(&mut out, *y);
             push_str(&mut out, uris, MAX_GUI_CLIPBOARD_LEN)?;
         }
+        GuiHostMsg::DmabufCap { enabled } => {
+            out.push(TAG_GUI_DMABUF_CAP);
+            out.push(u8::from(*enabled));
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -775,6 +868,9 @@ pub fn decode_host_msg(payload: &[u8]) -> io::Result<GuiHostMsg> {
             x: r.read_f32()?,
             y: r.read_f32()?,
             uris: r.read_str(MAX_GUI_CLIPBOARD_LEN)?,
+        },
+        TAG_GUI_DMABUF_CAP => GuiHostMsg::DmabufCap {
+            enabled: r.read_bool()?,
         },
         _ => return Err(invalid_data(format!("unknown gui host tag {tag:#x}"))),
     };
@@ -1131,5 +1227,38 @@ mod tests {
         raw_bad_icon.extend_from_slice(&8u32.to_le_bytes());
         raw_bad_icon.extend_from_slice(b"12345678");
         assert!(decode_guest_msg(&raw_bad_icon).is_err());
+
+        // WindowFrameDmabuf roundtrip & validation
+        let dmabuf_msg = GuiGuestMsg::WindowFrameDmabuf {
+            window_id: 7,
+            res_id: 42,
+            buf_width: 1280,
+            buf_height: 800,
+            stride: 1280 * 4,
+            drm_format: 0x3432_5258,
+            flags: 0,
+            seq: 99,
+        };
+        let enc = encode_guest_msg(&dmabuf_msg).expect("encode WindowFrameDmabuf");
+        assert_eq!(decode_guest_msg(&enc).expect("decode WindowFrameDmabuf"), dmabuf_msg);
+
+        let zero_res = GuiGuestMsg::WindowFrameDmabuf {
+            window_id: 7,
+            res_id: 0,
+            buf_width: 1280,
+            buf_height: 800,
+            stride: 1280 * 4,
+            drm_format: 0x3432_5258,
+            flags: 0,
+            seq: 99,
+        };
+        assert!(encode_guest_msg(&zero_res).is_err());
+
+        // DmabufCap roundtrip
+        for enabled in [false, true] {
+            let cap = GuiHostMsg::DmabufCap { enabled };
+            let enc = encode_host_msg(&cap).expect("encode DmabufCap");
+            assert_eq!(decode_host_msg(&enc).expect("decode DmabufCap"), cap);
+        }
     }
 }

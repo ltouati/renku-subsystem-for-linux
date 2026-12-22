@@ -39,6 +39,19 @@ pub trait GuiBackend: Send + Sync {
     fn create_window(&self, wid: u32, width: u32, height: u32, title: &str);
     fn set_title(&self, wid: u32, title: &str);
     fn set_window_icon(&self, _wid: u32, _png_bytes: &[u8]) {}
+    fn supports_3d_overlay(&self) -> bool {
+        false
+    }
+    fn set_window_3d_overlay(
+        &self,
+        _wid: u32,
+        _scanout_token: u32,
+        _src_w: u32,
+        _src_h: u32,
+        _flags: u32,
+    ) -> bool {
+        false
+    }
     fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]);
     fn destroy_window(&self, wid: u32);
     fn destroy_all_windows(&self);
@@ -279,6 +292,15 @@ pub mod renku {
             png_bytes: *const u8,
             png_len: usize,
         );
+        fn be_supports_3d_overlay() -> u8;
+        fn be_win_set_3d_overlay(
+            app: *mut BeAppHandle,
+            wid: u32,
+            scanout_token: u32,
+            src_w: u32,
+            src_h: u32,
+            flags: u32,
+        ) -> u8;
         fn be_win_blit(
             app: *mut BeAppHandle,
             wid: u32,
@@ -728,6 +750,25 @@ pub mod renku {
             self.with_app(|app| unsafe {
                 be_win_set_icon(app, wid, png_bytes.as_ptr(), png_bytes.len());
             });
+        }
+
+        fn supports_3d_overlay(&self) -> bool {
+            unsafe { be_supports_3d_overlay() != 0 }
+        }
+
+        fn set_window_3d_overlay(
+            &self,
+            wid: u32,
+            scanout_token: u32,
+            src_w: u32,
+            src_h: u32,
+            flags: u32,
+        ) -> bool {
+            let mut ok = false;
+            self.with_app(|app| unsafe {
+                ok = be_win_set_3d_overlay(app, wid, scanout_token, src_w, src_h, flags) != 0;
+            });
+            ok
         }
 
         fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]) {

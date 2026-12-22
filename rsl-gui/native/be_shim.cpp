@@ -43,6 +43,7 @@
 #include <TextView.h>
 #include <TranslationUtils.h>
 #include <View.h>
+#include <dlfcn.h>
 #include <Window.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -486,9 +487,33 @@ public:
         ReleaseBitmap();
     }
 
+    void Set3DOverlayActive(bool active, uint32_t token = 0, uint32_t src_w = 0, uint32_t src_h = 0) {
+        if (active && token != 0) {
+            overlay_token_ = token;
+            overlay_src_w_ = src_w;
+            overlay_src_h_ = src_h;
+        } else {
+            overlay_token_ = 0;
+            overlay_src_w_ = 0;
+            overlay_src_h_ = 0;
+        }
+        if (has_3d_overlay_ == active) return;
+        has_3d_overlay_ = active;
+        Invalidate();
+    }
+
+    bool Has3DOverlay() const { return has_3d_overlay_; }
+    uint32_t OverlayToken() const { return overlay_token_; }
+    uint32_t OverlaySrcW() const { return overlay_src_w_; }
+    uint32_t OverlaySrcH() const { return overlay_src_h_; }
+
     void ApplyFrame(uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
                     uint32_t dw, uint32_t dh, uint32_t src_stride,
                     const uint8_t* pixels, size_t pixel_len) {
+        has_3d_overlay_ = false;
+        overlay_token_ = 0;
+        overlay_src_w_ = 0;
+        overlay_src_h_ = 0;
         if (buf_w == 0 || buf_h == 0 || buf_w > kMaxDim || buf_h > kMaxDim) return;
         if (dw == 0 || dh == 0 || pixels == nullptr) return;
         if (static_cast<uint64_t>(dx) + dw > buf_w
@@ -545,6 +570,16 @@ public:
     }
 
     void Draw(BRect updateRect) override {
+        if (has_3d_overlay_) {
+            // Transparent punch-through so app_server's premultiplied desktop blends over
+            // the hardware Venus underlay without overwriting it with stale 2D pixels.
+            drawing_mode prev = DrawingMode();
+            SetDrawingMode(B_OP_COPY);
+            SetHighColor(0, 0, 0, 0);
+            FillRect(updateRect);
+            SetDrawingMode(prev);
+            return;
+        }
         if (bitmap_ != nullptr) {
             BRect bmp_bounds = bitmap_->Bounds();
             BRect draw_rect = updateRect & bmp_bounds;
@@ -732,6 +767,10 @@ private:
     BBitmap* bitmap_ = nullptr;
     uint32_t bmp_w_ = 0;
     uint32_t bmp_h_ = 0;
+    bool has_3d_overlay_ = false;
+    uint32_t overlay_token_ = 0;
+    uint32_t overlay_src_w_ = 0;
+    uint32_t overlay_src_h_ = 0;
     size_t bmp_bytes_ = 0;
     uint32_t buttons_down_ = 0;
 };
@@ -755,16 +794,13 @@ public:
     ShimView* SurfaceView() const { return view_; }
     void AllowClose() { force_close_ = true; }
 
-    void FrameResized(float newW, float newH) override {
-        cb_.on_configure(cb_.user_data, wid_,
-                         static_cast<uint32_t>(std::max(1.0f, newW + 1.0f)),
-                         static_cast<uint32_t>(std::max(1.0f, newH + 1.0f)),
-                         IsActive() ? 1 : 0);
-    }
+    void FrameResized(float newW, float newH) override;
 
     void WindowActivated(bool active) override;
 
     bool QuitRequested() override;
+
+    void Clear3DOverlayIfActive();
 
 private:
     static BRect InitialFrame(uint32_t wid, uint32_t width, uint32_t height) {
@@ -2188,6 +2224,59 @@ public:
         if (updated) SyncDeskbarTaskbar();
     }
 
+    using FnGetWindowToken = int32 (*)(BWindow*);
+    using FnSetWindow3DOverlay = status_t (*)(int32, uint32, uint32, uint32, uint32,
+                                              float, float, float, float, bool*);
+
+    static bool Resolve3DOverlayFns(FnGetWindowToken* out_tok, FnSetWindow3DOverlay* out_set) {
+        static FnGetWindowToken s_tok =
+            reinterpret_cast<FnGetWindowToken>(dlsym(RTLD_DEFAULT, "_renku_get_window_token"));
+        static FnSetWindow3DOverlay s_set = reinterpret_cast<FnSetWindow3DOverlay>(
+            dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay"));
+        if (out_tok != nullptr) *out_tok = s_tok;
+        if (out_set != nullptr) *out_set = s_set;
+        return s_tok != nullptr && s_set != nullptr;
+    }
+
+    bool SetWindow3DOverlay(uint32_t wid, uint32_t scanout_token, uint32_t src_w,
+                            uint32_t src_h, uint32_t /*wayland_flags*/) {
+        FnGetWindowToken fn_tok = nullptr;
+        FnSetWindow3DOverlay fn_set = nullptr;
+        if (!Resolve3DOverlayFns(&fn_tok, &fn_set)) return false;
+
+        BMessenger msgr;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto it = windows_.find(wid);
+            if (it == windows_.end()) return false;
+            msgr = it->second;
+        }
+        bool active = false;
+        if (msgr.LockTarget()) {
+            BLooper* looper = nullptr;
+            auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
+            if (win != nullptr && win->SurfaceView() != nullptr) {
+                int32 win_token = fn_tok(win);
+                if (win_token >= 0) {
+                    BRect r = win->SurfaceView()->Frame();
+                    // Always use B_ACCELERANT_LAYER_FLAG_UNDERLAY (0x10) when attaching;
+                    // Wayland zwp_linux_buffer_params flags are not accelerant layer flags.
+                    constexpr uint32 kLayerFlagUnderlay = 0x10U;
+                    uint32 overlay_flags = (scanout_token != 0) ? kLayerFlagUnderlay : 0U;
+                    status_t st = fn_set(win_token, scanout_token, src_w, src_h, overlay_flags,
+                                         r.left, r.top, r.right, r.bottom, &active);
+                    if (st == B_OK && active && scanout_token != 0) {
+                        win->SurfaceView()->Set3DOverlayActive(true, scanout_token, src_w, src_h);
+                    } else if (scanout_token == 0) {
+                        win->SurfaceView()->Set3DOverlayActive(false);
+                    }
+                }
+            }
+            if (looper != nullptr) looper->Unlock();
+        }
+        return active;
+    }
+
     void BlitWindow(uint32_t wid, uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
                     uint32_t dw, uint32_t dh, uint32_t stride,
                     const uint8_t* pixels, size_t pixel_len) {
@@ -2202,6 +2291,19 @@ public:
             BLooper* looper = nullptr;
             auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
             if (win != nullptr && win->SurfaceView() != nullptr) {
+                if (win->SurfaceView()->Has3DOverlay()) {
+                    FnGetWindowToken fn_tok = nullptr;
+                    FnSetWindow3DOverlay fn_set = nullptr;
+                    if (Resolve3DOverlayFns(&fn_tok, &fn_set)) {
+                        int32 win_token = fn_tok(win);
+                        if (win_token >= 0) {
+                            BRect r = win->SurfaceView()->Frame();
+                            bool dummy = false;
+                            (void)fn_set(win_token, 0, 0, 0, 0, r.left, r.top, r.right, r.bottom,
+                                         &dummy);
+                        }
+                    }
+                }
                 win->SurfaceView()->ApplyFrame(
                     buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len);
             }
@@ -2224,6 +2326,7 @@ public:
             BLooper* looper = nullptr;
             auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
             if (win != nullptr) {
+                win->Clear3DOverlayIfActive();
                 win->AllowClose();
                 win->Quit();
             } else if (looper != nullptr) {
@@ -2389,6 +2492,42 @@ private:
     bool deskbar_installed_ = false;
 };
 
+void ShimWindow::Clear3DOverlayIfActive() {
+    if (view_ == nullptr || !view_->Has3DOverlay()) return;
+    ShimApp::FnGetWindowToken fn_tok = nullptr;
+    ShimApp::FnSetWindow3DOverlay fn_set = nullptr;
+    if (ShimApp::Resolve3DOverlayFns(&fn_tok, &fn_set)) {
+        int32 win_token = fn_tok(this);
+        if (win_token >= 0) {
+            BRect r = view_->Frame();
+            bool dummy = false;
+            (void)fn_set(win_token, 0, 0, 0, 0, r.left, r.top, r.right, r.bottom, &dummy);
+        }
+    }
+    view_->Set3DOverlayActive(false);
+}
+
+void ShimWindow::FrameResized(float newW, float newH) {
+    if (view_ != nullptr && view_->Has3DOverlay() && view_->OverlayToken() != 0) {
+        ShimApp::FnGetWindowToken fn_tok = nullptr;
+        ShimApp::FnSetWindow3DOverlay fn_set = nullptr;
+        if (ShimApp::Resolve3DOverlayFns(&fn_tok, &fn_set)) {
+            int32 win_token = fn_tok(this);
+            if (win_token >= 0) {
+                BRect r = view_->Frame();
+                bool active = false;
+                (void)fn_set(win_token, view_->OverlayToken(), view_->OverlaySrcW(),
+                             view_->OverlaySrcH(), 0x10U, r.left, r.top, r.right, r.bottom,
+                             &active);
+            }
+        }
+    }
+    cb_.on_configure(cb_.user_data, wid_,
+                     static_cast<uint32_t>(std::max(1.0f, newW + 1.0f)),
+                     static_cast<uint32_t>(std::max(1.0f, newH + 1.0f)),
+                     IsActive() ? 1 : 0);
+}
+
 void ShimWindow::WindowActivated(bool active) {
     if (active) {
         cb_.on_keymap_changed(cb_.user_data);
@@ -2402,8 +2541,12 @@ void ShimWindow::WindowActivated(bool active) {
 }
 
 bool ShimWindow::QuitRequested() {
-    if (force_close_) return true;
+    if (force_close_) {
+        Clear3DOverlayIfActive();
+        return true;
+    }
     if (cb_.on_close_req(cb_.user_data, wid_) != 0) {
+        Clear3DOverlayIfActive();
         if (app_ != nullptr) app_->ForgetWindow(wid_, this);
         return true;
     }
@@ -3272,6 +3415,19 @@ void be_win_set_icon(BeAppHandle* app, uint32_t wid, const uint8_t* png_bytes, s
     if (app != nullptr) {
         reinterpret_cast<ShimApp*>(app)->SetWindowIcon(wid, png_bytes, png_len);
     }
+}
+
+uint8_t be_supports_3d_overlay() {
+    return ShimApp::Resolve3DOverlayFns(nullptr, nullptr) ? 1 : 0;
+}
+
+uint8_t be_win_set_3d_overlay(BeAppHandle* app, uint32_t wid, uint32_t scanout_token,
+                              uint32_t src_w, uint32_t src_h, uint32_t flags) {
+    if (app == nullptr) return 0;
+    return reinterpret_cast<ShimApp*>(app)->SetWindow3DOverlay(
+               wid, scanout_token, src_w, src_h, flags)
+        ? 1
+        : 0;
 }
 
 void be_win_blit(BeAppHandle* app, uint32_t wid, uint32_t buf_w, uint32_t buf_h,

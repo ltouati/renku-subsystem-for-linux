@@ -118,6 +118,7 @@ const MAX_DMABUF_PARAMS: usize = 64;
 const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = 0x4008_6409;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: libc::c_ulong = 0xC00C_642E;
 const DRM_IOCTL_VIRTGPU_MAP: libc::c_ulong = 0xC010_6441;
+const DRM_IOCTL_VIRTGPU_RESOURCE_INFO: libc::c_ulong = 0xC010_6445;
 const DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST: libc::c_ulong = 0xC02C_6446;
 const DRM_IOCTL_VIRTGPU_WAIT: libc::c_ulong = 0xC008_6448;
 
@@ -146,6 +147,14 @@ struct DrmVirtgpuMap {
     offset: u64,
     handle: u32,
     pad: u32,
+}
+
+#[repr(C)]
+struct DrmVirtgpuResourceInfo {
+    bo_handle: u32,
+    size: u32,
+    res_handle: u32,
+    blob_mem: u32,
 }
 
 #[repr(C)]
@@ -573,7 +582,9 @@ struct SharedHostBridge {
     ivshmem: Mutex<Option<IvshmemRing>>,
     host_shm_size: AtomicU32,
     host_supports_ack: AtomicBool,
+    host_supports_dmabuf: AtomicBool,
     in_flight_shm: AtomicU32,
+    next_dmabuf_seq: AtomicU32,
     next_window_id: AtomicU32,
     conn_gen: AtomicU64,
     window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
@@ -608,7 +619,9 @@ impl SharedHostBridge {
             ivshmem: Mutex::new(ivshmem),
             host_shm_size: AtomicU32::new(0),
             host_supports_ack: AtomicBool::new(false),
+            host_supports_dmabuf: AtomicBool::new(false),
             in_flight_shm: AtomicU32::new(0),
+            next_dmabuf_seq: AtomicU32::new(1),
             next_window_id: AtomicU32::new(1),
             conn_gen: AtomicU64::new(0),
             window_routes: Mutex::new(HashMap::new()),
@@ -619,6 +632,15 @@ impl SharedHostBridge {
 
     fn host_supports_ack(&self) -> bool {
         self.host_supports_ack.load(Ordering::Acquire)
+    }
+
+    fn host_supports_dmabuf(&self) -> bool {
+        self.host_supports_dmabuf.load(Ordering::Acquire)
+    }
+
+    fn alloc_dmabuf_seq(&self) -> u32 {
+        let s = self.next_dmabuf_seq.fetch_add(1, Ordering::Relaxed);
+        if s == 0 { 1 } else { s }
     }
 
     fn conn_gen(&self) -> u64 {
@@ -968,6 +990,9 @@ impl SharedHostBridge {
                     self.host_supports_ack.store(true, Ordering::Release);
                     self.host_shm_size.store(seq, Ordering::Release);
                 }
+                Ok(GuiHostMsg::DmabufCap { enabled }) => {
+                    self.host_supports_dmabuf.store(enabled, Ordering::Release);
+                }
                 Ok(msg) => {
                     if let GuiHostMsg::FrameAck { window_id, seq } = msg
                         && window_id != 0
@@ -993,7 +1018,8 @@ impl SharedHostBridge {
                         | GuiHostMsg::FileDrop { window_id, .. } => Some(*window_id),
                         GuiHostMsg::HelloAck { .. }
                         | GuiHostMsg::ClipboardUpdate { .. }
-                        | GuiHostMsg::Keymap { .. } => None,
+                        | GuiHostMsg::Keymap { .. }
+                        | GuiHostMsg::DmabufCap { .. } => None,
                     };
                     if let Some(wid) = target_id {
                         let sink = self
@@ -1255,6 +1281,9 @@ struct DmabufBacking {
     drm_fd: Option<Arc<OwnedFd>>,
     _dmabuf_fd: OwnedFd,
     bo_handle: u32,
+    virtgpu_res_id: u32,
+    drm_format: u32,
+    dmabuf_flags: u32,
     is_virtgpu: bool,
     ptr: *mut u8,
     map_len: usize,
@@ -1273,6 +1302,7 @@ impl DmabufBacking {
         height: usize,
         format: u32,
         flags: u32,
+        allow_zero_copy_res_id: bool,
     ) -> io::Result<Self> {
         let map_len = stride
             .checked_mul(height)
@@ -1286,6 +1316,7 @@ impl DmabufBacking {
         }
 
         let mut bo_handle: u32 = 0;
+        let mut virtgpu_res_id: u32 = 0;
         let mut is_virtgpu = false;
         let mut ptr: *mut u8 = std::ptr::null_mut();
 
@@ -1304,34 +1335,53 @@ impl DmabufBacking {
             };
             if rc == 0 && prime.handle != 0 {
                 bo_handle = prime.handle;
-                let mut vmap = DrmVirtgpuMap {
-                    offset: 0,
-                    handle: bo_handle,
-                    pad: 0,
+                let mut rinfo = DrmVirtgpuResourceInfo {
+                    bo_handle,
+                    size: 0,
+                    res_handle: 0,
+                    blob_mem: 0,
                 };
-                let mrc = unsafe {
-                    libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_VIRTGPU_MAP as _, &mut vmap)
+                let irc = unsafe {
+                    libc::ioctl(
+                        dfd.as_raw_fd(),
+                        DRM_IOCTL_VIRTGPU_RESOURCE_INFO as _,
+                        &mut rinfo,
+                    )
                 };
-                if mrc == 0 {
-                    let p = unsafe {
-                        libc::mmap(
-                            std::ptr::null_mut(),
-                            map_len,
-                            libc::PROT_READ,
-                            libc::MAP_SHARED,
-                            dfd.as_raw_fd(),
-                            vmap.offset as libc::off_t,
-                        )
+                if irc == 0 && rinfo.res_handle != 0 {
+                    virtgpu_res_id = rinfo.res_handle;
+                    is_virtgpu = true;
+                }
+                if !(allow_zero_copy_res_id && virtgpu_res_id != 0) {
+                    let mut vmap = DrmVirtgpuMap {
+                        offset: 0,
+                        handle: bo_handle,
+                        pad: 0,
                     };
-                    if p != libc::MAP_FAILED {
-                        ptr = p.cast();
-                        is_virtgpu = true;
+                    let mrc = unsafe {
+                        libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_VIRTGPU_MAP as _, &mut vmap)
+                    };
+                    if mrc == 0 {
+                        let p = unsafe {
+                            libc::mmap(
+                                std::ptr::null_mut(),
+                                map_len,
+                                libc::PROT_READ,
+                                libc::MAP_SHARED,
+                                dfd.as_raw_fd(),
+                                vmap.offset as libc::off_t,
+                            )
+                        };
+                        if p != libc::MAP_FAILED {
+                            ptr = p.cast();
+                            is_virtgpu = true;
+                        }
                     }
                 }
             }
         }
 
-        if ptr.is_null() {
+        if ptr.is_null() && !(allow_zero_copy_res_id && virtgpu_res_id != 0) {
             let p = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -1368,6 +1418,9 @@ impl DmabufBacking {
             drm_fd,
             _dmabuf_fd: dmabuf_fd,
             bo_handle,
+            virtgpu_res_id,
+            drm_format: format,
+            dmabuf_flags: flags,
             is_virtgpu,
             ptr,
             map_len,
@@ -1484,10 +1537,21 @@ struct SurfaceFrame {
 
 type RegionRects = Vec<(i32, i32, i32, i32)>;
 
+#[derive(Clone, Copy)]
+struct DmabufSurfaceFrame {
+    res_id: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    drm_format: u32,
+    flags: u32,
+}
+
 #[derive(Default)]
 struct SurfaceState {
     pending_buffer: Option<Option<u32>>,
     last_frame: Option<SurfaceFrame>,
+    last_dmabuf: Option<DmabufSurfaceFrame>,
     /// Pending damage rects `(x, y, w, h, is_buffer_coords)`.
     /// `wl_surface.damage` sets `is_buffer_coords = false` (scaled by `buffer_scale` on commit);
     /// `wl_surface.damage_buffer` sets `is_buffer_coords = true`.
@@ -2104,14 +2168,6 @@ fn create_keymap_memfd(keymap_text: &str) -> io::Result<(OwnedFd, u32)> {
 /// Probe `/dev/dri/renderD128` (VirtIO-GPU 3D render node) and return `(fd, st_rdev)`.
 #[cfg(target_os = "linux")]
 fn probe_drm_render_node() -> Option<(Arc<OwnedFd>, u64)> {
-    // In VirtIO-GPU Venus mode (CAPSET_VENUS without CAPSET_VIRGL), SHAREABLE HOST3D
-    // DMA-BUFs live in host GPU VRAM and are neither CPU-mappable via DRM_IOCTL_VIRTGPU_MAP
-    // nor readable via VirGL DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST. Do not advertise
-    // zwp_linux_dmabuf_v1 so Wayland clients (Chrome, GTK, Xwayland) present via wl_shm ->
-    // IVSHMEM zero-copy while still using hardware Venus Vulkan/Zink inside their GPU process.
-    if crate::has_virtio_gpu_venus_context_init() {
-        return None;
-    }
     let raw = unsafe {
         libc::open(
             c"/dev/dri/renderD128".as_ptr(),
@@ -2819,7 +2875,10 @@ impl WaylandClient {
                     g.u32(name).string(iface).u32(ver);
                     self.send_wl(g.finish())?;
                 }
-                if self.drm_render_dev_t.is_some() {
+                if self.drm_render_dev_t.is_some()
+                    && (!crate::has_virtio_gpu_venus_context_init()
+                        || self.bridge.host_supports_dmabuf())
+                {
                     let mut g = WlMsgWriter::new(reg_id, 0);
                     g.u32(GLOBAL_LINUX_DMABUF)
                         .string("zwp_linux_dmabuf_v1")
@@ -4014,6 +4073,7 @@ impl WaylandClient {
             ));
         }
 
+        let allow_zero_copy = self.bridge.host_supports_dmabuf();
         let backing = DmabufBacking::import(
             self.drm_render_fd.clone(),
             plane0.fd,
@@ -4022,6 +4082,7 @@ impl WaylandClient {
             height as usize,
             format,
             flags,
+            allow_zero_copy,
         )?;
         let wl_fmt = if matches!(format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_XBGR8888) {
             WL_SHM_FORMAT_XRGB8888
@@ -4066,6 +4127,23 @@ impl WaylandClient {
         let Some(surf) = self.surfaces.get_mut(&surf_id) else {
             return;
         };
+
+        // Zero-readback VirtIO-GPU Venus DMA-BUF path: record `res_id` without CPU mmap/copy.
+        if let BufferBacking::Dmabuf(ref dmabuf) = info.backing
+            && dmabuf.virtgpu_res_id != 0
+            && dmabuf.ptr.is_null()
+        {
+            surf.last_dmabuf = Some(DmabufSurfaceFrame {
+                res_id: dmabuf.virtgpu_res_id,
+                width: bw,
+                height: bh,
+                stride: info.stride,
+                drm_format: dmabuf.drm_format,
+                flags: dmabuf.dmabuf_flags,
+            });
+            return;
+        }
+        surf.last_dmabuf = None;
 
         let can_reuse = surf
             .last_frame
@@ -4488,6 +4566,24 @@ impl WaylandClient {
 
         // Fast zero-allocation partial-damage path: single root surface (even with CSD crop!).
         if !has_sub_frames && !has_popup_frames {
+            if let Some(db) = self
+                .surfaces
+                .get(&root_surf_id)
+                .and_then(|s| s.last_dmabuf)
+            {
+                let seq = self.bridge.alloc_dmabuf_seq();
+                let _ = self.bridge.send(GuiGuestMsg::WindowFrameDmabuf {
+                    window_id: wid,
+                    res_id: db.res_id,
+                    buf_width: db.width,
+                    buf_height: db.height,
+                    stride: db.stride,
+                    drm_format: db.drm_format,
+                    flags: db.flags,
+                    seq,
+                });
+                return Ok(1);
+            }
             if let Some(frame) = self
                 .surfaces
                 .get(&root_surf_id)
@@ -5498,7 +5594,7 @@ impl WaylandClient {
                     self.send_wl(WlMsgWriter::new(dd_id, 2).finish())?;
                 }
             }
-            GuiHostMsg::HelloAck { .. } => {}
+            GuiHostMsg::HelloAck { .. } | GuiHostMsg::DmabufCap { .. } => {}
         }
         Ok(())
     }

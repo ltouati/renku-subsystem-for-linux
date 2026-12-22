@@ -2,7 +2,7 @@
 //! Core `rsl-gui` protocol session: Unix/TCP listener, `rsl-proto` framing, IVSHMEM zero-copy
 //! frame blitting, `FrameAck` pacing, live keymap sync, and echo-suppressed clipboard sync.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -15,7 +15,175 @@ use std::time::Duration;
 
 const MAX_OPEN_WINDOWS: usize = 64;
 const MAX_SHM_COPY_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_VENUS_SCANOUT_SOCK: &str = "/tmp/rsl-venus-scanout.sock";
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+
+/// Client to `vmm`'s Venus scanout bridge + lightweight Venus channel registration
+/// so `app_server`'s `venus_validate_layer_buffer(scanout_token, rsl_gui_pid)` succeeds.
+struct VenusScanoutClient {
+    sock_path: PathBuf,
+    stream: Option<UnixStream>,
+    cache: HashMap<(u32, u32, u32, u32, u32), u32>,
+    venus_dl: *mut std::ffi::c_void,
+    venus_client: *mut std::ffi::c_void,
+    venus_disconnect: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    #[cfg(test)]
+    bypass_venus_channel: bool,
+}
+
+// SAFETY: accessed exclusively on a single session thread.
+unsafe impl Send for VenusScanoutClient {}
+
+impl Drop for VenusScanoutClient {
+    fn drop(&mut self) {
+        if !self.venus_client.is_null()
+            && let Some(disc) = self.venus_disconnect
+        {
+            unsafe { disc(self.venus_client) };
+            self.venus_client = std::ptr::null_mut();
+        }
+        if !self.venus_dl.is_null() {
+            unsafe { libc::dlclose(self.venus_dl) };
+            self.venus_dl = std::ptr::null_mut();
+        }
+    }
+}
+
+impl VenusScanoutClient {
+    fn new(override_sock: Option<PathBuf>) -> Self {
+        #[cfg(test)]
+        let bypass_venus_channel = override_sock.is_some();
+        let sock_path = override_sock
+            .or_else(|| {
+                std::env::var("RENKU_RSL_SCANOUT_SOCK")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_VENUS_SCANOUT_SOCK));
+        Self {
+            sock_path,
+            stream: None,
+            cache: HashMap::new(),
+            venus_dl: std::ptr::null_mut(),
+            venus_client: std::ptr::null_mut(),
+            venus_disconnect: None,
+            #[cfg(test)]
+            bypass_venus_channel,
+        }
+    }
+
+    fn ensure_venus_channel(&mut self) -> bool {
+        #[cfg(test)]
+        if self.bypass_venus_channel {
+            return true;
+        }
+        if !self.venus_client.is_null() {
+            return true;
+        }
+        let mut dl: *mut std::ffi::c_void = std::ptr::null_mut();
+        for lib in [
+            c"libvenus_transport.so",
+            c"/boot/system/lib/libvenus_transport.so",
+        ] {
+            let h = unsafe { libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if !h.is_null() {
+                dl = h;
+                break;
+            }
+        }
+        if dl.is_null() {
+            return false;
+        }
+        type FnConnect = unsafe extern "C" fn(
+            *const std::ffi::c_char,
+            *const std::ffi::c_char,
+            *mut *mut std::ffi::c_void,
+        ) -> std::ffi::c_int;
+        let conn_ptr = unsafe { libc::dlsym(dl, c"venus_client_connect".as_ptr()) };
+        let disc_ptr = unsafe { libc::dlsym(dl, c"venus_client_disconnect".as_ptr()) };
+        if conn_ptr.is_null() || disc_ptr.is_null() {
+            unsafe { libc::dlclose(dl) };
+            return false;
+        }
+        let connect: FnConnect = unsafe { std::mem::transmute(conn_ptr) };
+        let disconnect: unsafe extern "C" fn(*mut std::ffi::c_void) =
+            unsafe { std::mem::transmute(disc_ptr) };
+
+        let mut client: *mut std::ffi::c_void = std::ptr::null_mut();
+        for sock in [c"/var/run/venus/renku-venus.sock", c"/tmp/renku-venus.sock"] {
+            let rc = unsafe { connect(sock.as_ptr(), c"rsl-gui-dmabuf".as_ptr(), &mut client) };
+            if rc == 0 && !client.is_null() {
+                self.venus_dl = dl;
+                self.venus_client = client;
+                self.venus_disconnect = Some(disconnect);
+                return true;
+            }
+        }
+        unsafe { libc::dlclose(dl) };
+        false
+    }
+
+    fn is_available(&mut self) -> bool {
+        if !self.sock_path.exists() {
+            return false;
+        }
+        self.ensure_venus_channel()
+    }
+
+    fn resolve_scanout_token(
+        &mut self,
+        res_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        drm_format: u32,
+    ) -> Option<u32> {
+        let key = (res_id, width, height, stride, drm_format);
+        if let Some(&tok) = self.cache.get(&key) {
+            return Some(tok);
+        }
+        if !self.ensure_venus_channel() {
+            return None;
+        }
+        if self.stream.is_none() {
+            let s = UnixStream::connect(&self.sock_path).ok()?;
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            self.stream = Some(s);
+        }
+        let pid = std::process::id();
+        let mut req = [0u8; 24];
+        req[0..4].copy_from_slice(&res_id.to_le_bytes());
+        req[4..8].copy_from_slice(&width.to_le_bytes());
+        req[8..12].copy_from_slice(&height.to_le_bytes());
+        req[12..16].copy_from_slice(&stride.to_le_bytes());
+        req[16..20].copy_from_slice(&drm_format.to_le_bytes());
+        req[20..24].copy_from_slice(&pid.to_le_bytes());
+
+        let mut rsp = [0u8; 8];
+        let ok = if let Some(ref mut s) = self.stream {
+            s.write_all(&req).is_ok() && s.read_exact(&mut rsp).is_ok()
+        } else {
+            false
+        };
+        if !ok {
+            self.stream = None;
+            return None;
+        }
+        let rc = i32::from_le_bytes([rsp[0], rsp[1], rsp[2], rsp[3]]);
+        let tok = u32::from_le_bytes([rsp[4], rsp[5], rsp[6], rsp[7]]);
+        if rc == 0 && tok != 0 {
+            if self.cache.len() >= 128 {
+                self.cache.clear();
+            }
+            self.cache.insert(key, tok);
+            Some(tok)
+        } else {
+            None
+        }
+    }
+}
 
 #[must_use]
 fn has_valid_png_signature(bytes: &[u8]) -> bool {
@@ -209,6 +377,7 @@ pub struct GuiSession {
     active_windows: Mutex<HashSet<u32>>,
     close_sent: Mutex<HashSet<u32>>,
     server_thread: Mutex<Option<JoinHandle<()>>>,
+    scanout_sock_override: Option<PathBuf>,
 }
 
 impl GuiSession {
@@ -217,6 +386,16 @@ impl GuiSession {
         endpoint: ListenEndpoint,
         shm: ShmAttachment,
         backend: Arc<dyn GuiBackend>,
+    ) -> Arc<Self> {
+        Self::new_with_scanout_sock(endpoint, shm, backend, None)
+    }
+
+    #[must_use]
+    fn new_with_scanout_sock(
+        endpoint: ListenEndpoint,
+        shm: ShmAttachment,
+        backend: Arc<dyn GuiBackend>,
+        scanout_sock_override: Option<PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
@@ -235,6 +414,7 @@ impl GuiSession {
             active_windows: Mutex::new(HashSet::new()),
             close_sent: Mutex::new(HashSet::new()),
             server_thread: Mutex::new(None),
+            scanout_sock_override,
         })
     }
 
@@ -342,6 +522,13 @@ impl GuiSession {
             window_id: 0,
             seq: attached_shm as u32,
         });
+
+        let mut scanout_client = VenusScanoutClient::new(self.scanout_sock_override.clone());
+        let dmabuf_enabled =
+            self.backend.supports_3d_overlay() && scanout_client.is_available();
+        if dmabuf_enabled {
+            self.sender.send(&GuiHostMsg::DmabufCap { enabled: true });
+        }
 
         let mut shm_scratch: Vec<u8> = Vec::new();
         while !self.stop.load(Ordering::SeqCst) {
@@ -462,6 +649,25 @@ impl GuiSession {
                                 &shm_scratch,
                             );
                         }
+                    }
+                    self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
+                }
+                GuiGuestMsg::WindowFrameDmabuf {
+                    window_id,
+                    res_id,
+                    buf_width,
+                    buf_height,
+                    stride,
+                    drm_format,
+                    flags,
+                    seq,
+                } => {
+                    if let Some(tok) = scanout_client.resolve_scanout_token(
+                        res_id, buf_width, buf_height, stride, drm_format,
+                    ) {
+                        let _ = self.backend.set_window_3d_overlay(
+                            window_id, tok, buf_width, buf_height, flags,
+                        );
                     }
                     self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
                 }
@@ -729,11 +935,15 @@ mod tests {
     use rsl_proto::gui::{read_gui_host_msg, write_gui_guest_msg};
     use std::time::Instant;
 
+    type OverlayCall = (u32, u32, u32, u32, u32);
+
     #[derive(Default)]
     struct MockBackend {
         created: Mutex<Vec<(u32, u32, u32, String)>>,
         icons: Mutex<Vec<(u32, Vec<u8>)>>,
         blits: Mutex<Vec<(u32, BlitRect, Vec<u8>)>>,
+        overlays: Mutex<Vec<OverlayCall>>,
+        enable_3d_overlay: bool,
         destroyed: Mutex<Vec<u32>>,
         clipboard: Mutex<Option<String>>,
         keymap: Mutex<Option<CompiledRenkuKeyMap>>,
@@ -749,6 +959,23 @@ mod tests {
         fn set_title(&self, _wid: u32, _title: &str) {}
         fn set_window_icon(&self, wid: u32, png_bytes: &[u8]) {
             self.icons.lock().unwrap().push((wid, png_bytes.to_vec()));
+        }
+        fn supports_3d_overlay(&self) -> bool {
+            self.enable_3d_overlay
+        }
+        fn set_window_3d_overlay(
+            &self,
+            wid: u32,
+            scanout_token: u32,
+            src_w: u32,
+            src_h: u32,
+            flags: u32,
+        ) -> bool {
+            self.overlays
+                .lock()
+                .unwrap()
+                .push((wid, scanout_token, src_w, src_h, flags));
+            true
         }
         fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]) {
             let need = (rect.stride as usize) * (rect.dh as usize);
@@ -1007,5 +1234,128 @@ mod tests {
         assert!(!has_valid_png_signature(b"GIF89a\x01\x00\x01\x00")); // GIF
         assert!(!has_valid_png_signature(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")); // SVG
         assert!(has_valid_png_signature(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
+    }
+
+    #[test]
+    fn test_session_dmabuf_cap_and_window_frame_dmabuf() {
+        let nanos = Instant::now().elapsed().as_nanos();
+        let gui_sock = std::env::temp_dir().join(format!(
+            "rsl-gui-dmabuf-{}-{}.sock",
+            std::process::id(),
+            nanos
+        ));
+        let scanout_sock = std::env::temp_dir().join(format!(
+            "rsl-gui-scanout-{}-{}.sock",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_file(&scanout_sock);
+        let scanout_listener = UnixListener::bind(&scanout_sock).unwrap();
+        let scanout_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = scanout_listener.accept() {
+                let mut req = [0u8; 24];
+                while s.read_exact(&mut req).is_ok() {
+                    let res_id = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+                    let pid = u32::from_le_bytes([req[20], req[21], req[22], req[23]]);
+                    assert_eq!(pid, std::process::id());
+                    let mut rsp = [0u8; 8];
+                    rsp[0..4].copy_from_slice(&0i32.to_le_bytes());
+                    rsp[4..8].copy_from_slice(&(0x9000 + res_id).to_le_bytes());
+                    if s.write_all(&rsp).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mock = Arc::new(MockBackend {
+            enable_3d_overlay: true,
+            ..Default::default()
+        });
+        let session = GuiSession::new_with_scanout_sock(
+            ListenEndpoint::Unix(gui_sock.clone()),
+            ShmAttachment::from_test_bytes(vec![0u8; 4096]),
+            Arc::clone(&mock) as Arc<dyn GuiBackend>,
+            Some(scanout_sock.clone()),
+        );
+        session.on_ready(1440, 900);
+
+        let mut client = loop {
+            match UnixStream::connect(&gui_sock) {
+                Ok(s) => break s,
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::Hello {
+                version: GUI_PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::HelloAck {
+                version: GUI_PROTOCOL_VERSION,
+                ok: true,
+                screen_width: 1440,
+                screen_height: 900,
+            }
+        );
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::FrameAck {
+                window_id: 0,
+                seq: 4096,
+            }
+        );
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::DmabufCap { enabled: true }
+        );
+
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowCreate {
+                window_id: 3,
+                width: 1024,
+                height: 768,
+                title: "Chrome".into(),
+                app_id: "chrome".into(),
+            },
+        )
+        .unwrap();
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowFrameDmabuf {
+                window_id: 3,
+                res_id: 55,
+                buf_width: 1024,
+                buf_height: 768,
+                stride: 4096,
+                drm_format: 0x3432_5258,
+                flags: 1,
+                seq: 99,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::FrameAck {
+                window_id: 3,
+                seq: 99,
+            }
+        );
+        assert_eq!(
+            mock.overlays.lock().unwrap().as_slice(),
+            &[(3, 0x9000 + 55, 1024, 768, 1)]
+        );
+
+        drop(client);
+        session.stop();
+        let _ = scanout_thread.join();
+        let _ = std::fs::remove_file(&gui_sock);
+        let _ = std::fs::remove_file(&scanout_sock);
     }
 }
