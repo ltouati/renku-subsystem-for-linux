@@ -21,17 +21,19 @@ from pathlib import Path
 
 VMM_ROOT = Path(__file__).resolve().parent.parent
 HAIKU_ROOT = VMM_ROOT.parent
-HAIKU_NVMM = HAIKU_ROOT / "haiku-nvmm"
+from qemu_test_lib import (
+    BASE_IMAGE,
+    BFS_SHELL,
+    HAIKU_HPKG,
+    HAIKU_NVMM,
+    LINUX_DISK,
+    LINUX_KERNEL,
+)
 
-BASE_IMAGE = HAIKU_NVMM / "generated.x86_64/haiku-nightly.image"
-HAIKU_HPKG = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg"
-BFS_SHELL = HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell"
 VMM_CLI = VMM_ROOT / "target/x86_64-unknown-haiku/release/vmm-cli"
 RSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsld"
 RSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsl"
 RSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/rsl-agent"
-LINUX_KERNEL = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
-LINUX_DISK = VMM_ROOT / "kernels/ubuntu-jammy.ext4"
 
 USER_BOOTSCRIPT = r"""#!/bin/sh
 sleep 2

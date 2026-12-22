@@ -19,18 +19,20 @@ from pathlib import Path
 
 VMM_ROOT = Path(__file__).resolve().parent.parent
 HAIKU_ROOT = VMM_ROOT.parent
-HAIKU_NVMM = HAIKU_ROOT / "haiku-nvmm"
+from qemu_test_lib import (
+    BASE_IMAGE,
+    BFS_SHELL,
+    HAIKU_HPKG,
+    HAIKU_NVMM,
+    LINUX_DISK,
+    LINUX_KERNEL,
+)
 
-BASE_IMAGE = HAIKU_NVMM / "generated.x86_64/haiku-nightly.image"
-HAIKU_HPKG = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg"
-BFS_SHELL = HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell"
 HAIKU_GCC = HAIKU_NVMM / "generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc"
 DEVEL_LIB = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib"
 SYS_LIB = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib"
 SYS_INC = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/headers"
 VMM_CLI = VMM_ROOT / "target/x86_64-unknown-haiku/release/vmm-cli"
-LINUX_KERNEL = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
-LINUX_DISK = VMM_ROOT / "kernels/ubuntu-jammy.ext4"
 
 # Tiny standalone C helper for Haiku to send one command line to a Unix socket or TCP port.
 SOCK_CMD_C = r"""
