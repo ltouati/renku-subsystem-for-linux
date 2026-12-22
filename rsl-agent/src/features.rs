@@ -211,6 +211,31 @@ fn append_provision_log(msg: &str) {
     }
 }
 
+/// Standard system PATH ensuring `dockerd` finds `docker-proxy`, `containerd`, and `runc`.
+const DOCKER_SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Remove stale Docker and containerd PID/socket files left behind by an unclean VM shutdown.
+///
+/// On persistent `/run` / `/var/run`, a stale `containerd.pid` (e.g. `129`) can collide with
+/// an unrelated process (such as Chrome) on the next boot, causing `dockerd` to think
+/// `containerd` is still running and time out waiting for `containerd.sock`.
+pub(crate) fn clean_stale_docker_runtime_files(run_root: &Path) {
+    const STALE_REL_PATHS: &[&str] = &[
+        "docker.sock",
+        "docker.pid",
+        "docker-ssd.pid",
+        "docker/containerd/containerd.pid",
+        "docker/containerd/containerd.sock",
+        "docker/containerd/containerd.sock.ttrpc",
+        "docker/containerd/containerd-debug.sock",
+        "containerd/containerd.pid",
+        "containerd/containerd.sock",
+    ];
+    for rel in STALE_REL_PATHS {
+        let _ = std::fs::remove_file(run_root.join(rel));
+    }
+}
+
 fn start_docker_daemon_async() {
     let _ = thread::Builder::new()
         .name("rsl-docker-start".into())
@@ -220,11 +245,22 @@ fn start_docker_daemon_async() {
 }
 
 fn start_docker_daemon_now() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+
+    static DOCKER_START_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = DOCKER_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     if !any_exists(&["/usr/bin/dockerd", "/usr/sbin/dockerd"]) {
+        return;
+    }
+    if UnixStream::connect("/var/run/docker.sock").is_ok() {
         return;
     }
     let already_running = Command::new("/bin/sh")
         .args(["-c", "pidof dockerd >/dev/null 2>&1"])
+        .env("PATH", DOCKER_SYSTEM_PATH)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -233,17 +269,31 @@ fn start_docker_daemon_now() {
     if already_running {
         return;
     }
+
     append_provision_log("Starting Docker daemon (dockerd)...");
-    let _ = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "rm -f /var/run/docker.pid /run/docker-ssd.pid; \
-             nohup dockerd >>/var/log/docker.log 2>&1 </dev/null &",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    clean_stale_docker_runtime_files(Path::new("/var/run"));
+    clean_stale_docker_runtime_files(Path::new("/run"));
+
+    let init_script = Path::new("/etc/init.d/docker");
+    let use_init_script = std::fs::metadata(init_script)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+    if use_init_script {
+        let _ = Command::new(init_script)
+            .arg("start")
+            .env("PATH", DOCKER_SYSTEM_PATH)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    } else {
+        let _ = Command::new("/bin/sh")
+            .args(["-c", "nohup dockerd >>/var/log/docker.log 2>&1 </dev/null &"])
+            .env("PATH", DOCKER_SYSTEM_PATH)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Spawn a non-blocking background thread that installs any missing guest packages required
@@ -381,5 +431,42 @@ mod tests {
                 screen: true,
             }
         );
+    }
+
+    #[test]
+    fn test_clean_stale_docker_runtime_files_removes_containerd_and_docker_pids() {
+        let dir =
+            std::env::temp_dir().join(format!("rsl-docker-clean-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let containerd_dir = dir.join("docker/containerd");
+        std::fs::create_dir_all(&containerd_dir).unwrap();
+        let standalone_ctrd = dir.join("containerd");
+        std::fs::create_dir_all(&standalone_ctrd).unwrap();
+
+        let stale_files = [
+            dir.join("docker.sock"),
+            dir.join("docker.pid"),
+            dir.join("docker-ssd.pid"),
+            containerd_dir.join("containerd.pid"),
+            containerd_dir.join("containerd.sock"),
+            containerd_dir.join("containerd.sock.ttrpc"),
+            containerd_dir.join("containerd-debug.sock"),
+            standalone_ctrd.join("containerd.pid"),
+            standalone_ctrd.join("containerd.sock"),
+        ];
+        for f in &stale_files {
+            std::fs::write(f, b"129\n").unwrap();
+        }
+        // Preserve unrelated config files like containerd.toml.
+        let keep = containerd_dir.join("containerd.toml");
+        std::fs::write(&keep, b"version = 2\n").unwrap();
+
+        clean_stale_docker_runtime_files(&dir);
+
+        for f in &stale_files {
+            assert!(!f.exists(), "stale runtime file must be removed: {}", f.display());
+        }
+        assert!(keep.exists(), "containerd.toml must be preserved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

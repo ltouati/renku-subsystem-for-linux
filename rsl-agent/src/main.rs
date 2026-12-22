@@ -350,42 +350,6 @@ fn run_pid1_reaper_if_needed() -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
-fn maybe_autostart_docker() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixStream;
-    let init_script = Path::new("/etc/init.d/docker");
-    let Ok(meta) = fs::metadata(init_script) else {
-        return;
-    };
-    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
-        return;
-    }
-    let sock = Path::new("/var/run/docker.sock");
-    if UnixStream::connect(sock).is_ok() {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("rsl-docker-autostart".into())
-        .spawn(|| {
-            let _ = fs::remove_file("/var/run/docker.sock");
-            let _ = fs::remove_file("/var/run/docker.pid");
-            let _ = Command::new("/etc/init.d/docker")
-                .arg("start")
-                .env(
-                    "PATH",
-                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                )
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
-}
-
-#[cfg(not(target_os = "linux"))]
-fn maybe_autostart_docker() {}
-
 fn main() -> std::io::Result<()> {
     let raw_args: Vec<String> = env::args().collect();
     if let Some(code) = rsl_agent::interop::maybe_dispatch_multicall(&raw_args) {
@@ -436,17 +400,13 @@ fn main() -> std::io::Result<()> {
     };
 
     // Read `/proc/cmdline` AFTER `bootstrap_guest_init()` has mounted `/proc`.
-    if init_mode {
-        if let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
-            && cmdline
-                .split_whitespace()
-                .any(|tok| tok == "rsl.vsock_only=1")
-        {
-            vsock_only = true;
-        }
-        if rsl_agent::features::GuestFeatures::from_proc_cmdline().docker {
-            maybe_autostart_docker();
-        }
+    if init_mode
+        && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
+        && cmdline
+            .split_whitespace()
+            .any(|tok| tok == "rsl.vsock_only=1")
+    {
+        vsock_only = true;
     }
 
     #[cfg(target_os = "linux")]

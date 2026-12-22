@@ -167,6 +167,15 @@ impl Write for TunnelStream {
     }
 }
 
+/// Netmask for RenkuOS (`loop`) alias IPs (`127.17.x.y`).
+///
+/// Must match `127.0.0.1`'s `/8` (`255.0.0.0`) rather than `/32` (`255.255.255.255`):
+/// on RenkuOS/Haiku, `SIOCAIFADDR` with `/32` installs a non-local `127.17.x.y/32`
+/// network route above the `--HL--` local host route, shadowing it and causing
+/// host TCP `connect()` calls (e.g. from WebPositive) to time out.
+#[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
+pub(crate) const RENKU_LOOPBACK_ALIAS_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 0, 0, 0);
+
 #[cfg(target_os = "haiku")]
 pub struct RenkuLoopbackBackend;
 
@@ -174,7 +183,6 @@ pub struct RenkuLoopbackBackend;
 impl RenkuLoopbackBackend {
     // Verified against haiku-nvmm/headers/posix/{sys/sockio.h,net/if.h,net/route.h,netinet/in.h}
     // and live-tested on RenkuOS x86_64: sizeof(ifaliasreq)=432, sizeof(ifreq)=88, sizeof(sockaddr_in)=32.
-    const SIOCADDRT: libc::c_ulong = 8900;
     const SIOCDELRT: libc::c_ulong = 8901;
     const SIOCDIFADDR: libc::c_ulong = 8918;
     const SIOCAIFADDR: libc::c_ulong = 8919;
@@ -268,7 +276,7 @@ impl LoopbackAliasBackend for RenkuLoopbackBackend {
             ifra_index: 0,
             ifra_addr: Self::fill_sockaddr_in(ip),
             ifra_broadaddr: unsafe { std::mem::zeroed() },
-            ifra_mask: Self::fill_sockaddr_in(Ipv4Addr::new(255, 255, 255, 255)),
+            ifra_mask: Self::fill_sockaddr_in(RENKU_LOOPBACK_ALIAS_NETMASK),
             ifra_flags: 0,
         };
         let add_rc = unsafe {
@@ -279,46 +287,15 @@ impl LoopbackAliasBackend for RenkuLoopbackBackend {
                 std::mem::size_of::<HaikuIfAliasReq>(),
             )
         };
-        if add_rc < 0 {
-            let err = io::Error::last_os_error();
-            // EEXIST / EADDRINUSE is fine if a prior run left the alias around.
-            if err.raw_os_error() != Some(libc::EEXIST)
-                && err.raw_os_error() != Some(libc::EADDRINUSE)
-            {
-                unsafe { libc::close(fd) };
-                return Err(err);
-            }
-        }
-
-        let mut dst = Self::fill_sockaddr_in(ip);
-        let mut rtreq = HaikuIfReqRoute {
-            ifr_name: Self::make_if_name(),
-            ifr_route: HaikuRouteEntry {
-                destination: (&raw mut dst).cast::<libc::sockaddr>(),
-                mask: std::ptr::null_mut(),
-                gateway: std::ptr::null_mut(),
-                source: std::ptr::null_mut(),
-                flags: Self::RTF_LOCAL | Self::RTF_HOST,
-                mtu: 0,
-            },
-            _pad: [0; 16],
-        };
-        let rt_rc = unsafe {
-            libc::ioctl(
-                fd,
-                Self::SIOCADDRT,
-                &raw mut rtreq,
-                std::mem::size_of::<HaikuIfReqRoute>(),
-            )
-        };
-        let rt_err = if rt_rc < 0 {
+        let add_err = if add_rc < 0 {
             Some(io::Error::last_os_error())
         } else {
             None
         };
         unsafe { libc::close(fd) };
-        if let Some(err) = rt_err
+        if let Some(err) = add_err
             && err.raw_os_error() != Some(libc::EEXIST)
+            && err.raw_os_error() != Some(libc::EADDRINUSE)
         {
             return Err(err);
         }
@@ -1164,5 +1141,14 @@ mod tests {
 
         mgr.clear_routes();
         let _ = fs::remove_file(&hosts_path);
+    }
+
+    #[test]
+    fn test_renku_loopback_alias_netmask_avoids_shadowing_slash32_route() {
+        // On RenkuOS (Haiku), SIOCAIFADDR on `loop` with 255.255.255.255 installs a
+        // non-local `/32` network route above the `--HL--` local host route, causing
+        // TCP connect() to `127.17.x.y` (e.g. from WebPositive) to time out.
+        // Using 255.0.0.0 (matching 127.0.0.1/8) installs only the local `--HL--` route.
+        assert_eq!(RENKU_LOOPBACK_ALIAS_NETMASK, Ipv4Addr::new(255, 0, 0, 0));
     }
 }
