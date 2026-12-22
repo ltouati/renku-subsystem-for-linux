@@ -9,11 +9,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use rsl_gui::audio::{AudioCaptureBridge, AudioSource};
 use rsl_gui::video::{VideoCaptureBridge, VideoSource};
 use rsl_proto::gui::{
     BTN_LEFT, GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, read_gui_guest_msg, write_gui_host_msg,
@@ -26,6 +27,8 @@ const VIDEO_VERIFIER_FRAME_BYTES: usize =
     (VIDEO_VERIFIER_WIDTH as usize) * (VIDEO_VERIFIER_HEIGHT as usize) * 2;
 /// Deterministic YUYV macropixel pattern `[Y0, U, Y1, V]`.
 const VIDEO_VERIFIER_YUYV_PATTERN: [u8; 4] = [0x5A, 0x80, 0xA5, 0x80];
+/// Deterministic 48 kHz stereo S16LE PCM frame `[L_lo, L_hi, R_lo, R_hi]`.
+const AUDIO_IN_VERIFIER_PCM_PATTERN: [u8; 4] = [0x34, 0x12, 0x78, 0x56];
 
 struct SharedLog {
     file: Mutex<Option<File>>,
@@ -104,26 +107,98 @@ impl VideoSource for VerifierVideoSource {
     }
 }
 
+struct VerifierAudioSource {
+    log: Arc<SharedLog>,
+    connects: AtomicU32,
+    chunks_sent: AtomicU32,
+}
+
+impl VerifierAudioSource {
+    fn new(log: Arc<SharedLog>) -> Arc<Self> {
+        Arc::new(Self {
+            log,
+            connects: AtomicU32::new(0),
+            chunks_sent: AtomicU32::new(0),
+        })
+    }
+}
+
+impl AudioSource for VerifierAudioSource {
+    fn start(&self, sample_rate: u32, channels: u16) -> bool {
+        let count = self.connects.fetch_add(1, Ordering::AcqRel) + 1;
+        self.log.write_line(&format!(
+            "AUDIO_IN_VERIFIER_START count={count} rate={sample_rate} ch={channels}"
+        ));
+        true
+    }
+
+    fn read_pcm(&self, out: &mut [u8], _timeout_ms: u32) -> usize {
+        thread::sleep(Duration::from_millis(10));
+        let n = (out.len() / 4) * 4;
+        if n == 0 {
+            return 0;
+        }
+        for chunk in out[..n].as_chunks_mut::<4>().0 {
+            *chunk = AUDIO_IN_VERIFIER_PCM_PATTERN;
+        }
+        let seq = self.chunks_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        if seq <= 3 || seq.is_multiple_of(20) {
+            self.log
+                .write_line(&format!("AUDIO_IN_VERIFIER_CHUNK seq={seq} bytes={n}"));
+        }
+        n
+    }
+
+    fn stop(&self) {
+        let connects = self.connects.load(Ordering::Acquire);
+        let chunks = self.chunks_sent.load(Ordering::Acquire);
+        self.log.write_line(&format!(
+            "AUDIO_IN_VERIFIER_STOP connects={connects} chunks={chunks}"
+        ));
+    }
+}
+
 fn main() {
     let mut unix_path: Option<PathBuf> = None;
     let mut video_unix: Option<PathBuf> = None;
+    let mut audio_unix: Option<PathBuf> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--unix" => unix_path = args.next().map(PathBuf::from),
             "--video-unix" => video_unix = args.next().map(PathBuf::from),
-            "--shm-area-file" | "--daemon-sock" | "--audio-unix" | "--tray-addon" => {
+            "--audio-unix" => audio_unix = args.next().map(PathBuf::from),
+            "--shm-area-file" | "--daemon-sock" | "--tray-addon" => {
                 let _ = args.next();
             }
             "--deskbar" | "--no-clipboard" => {}
             _ => {}
         }
     }
-    if unix_path.is_none() && video_unix.is_none() {
+    if unix_path.is_none() && video_unix.is_none() && audio_unix.is_none() {
         process::exit(2);
     }
 
     let log = SharedLog::open("/tmp/gui_verifier.log");
+
+    let mut _audio_in_bridge = if let Some(apath) = audio_unix {
+        let mut in_os = apath.into_os_string();
+        in_os.push(".in");
+        let in_sock = PathBuf::from(in_os);
+        let src = VerifierAudioSource::new(Arc::clone(&log));
+        match AudioCaptureBridge::start(in_sock, src) {
+            Ok(bridge) => {
+                log.write_line("AUDIO_IN_VERIFIER_LISTENING");
+                Some(bridge)
+            }
+            Err(_) => {
+                log.write_line("ERR_AUDIO_IN_BIND");
+                process::exit(5);
+            }
+        }
+    } else {
+        None
+    };
 
     let mut _video_bridge = if let Some(vpath) = video_unix {
         let src = VerifierVideoSource::new(Arc::clone(&log));

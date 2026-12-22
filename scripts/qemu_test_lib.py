@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -11,13 +12,27 @@ import time
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
+
+def _env_path(var: str, default: Path) -> Path:
+    val = os.environ.get(var, "").strip()
+    return Path(val) if val else default
+
+
 VMM_ROOT = Path(__file__).resolve().parent.parent
 HAIKU_ROOT = VMM_ROOT.parent
-HAIKU_NVMM = HAIKU_ROOT / "haiku-nvmm"
+HAIKU_NVMM = _env_path("RENKU_SYSROOT", HAIKU_ROOT / "haiku-nvmm")
 
-BASE_IMAGE = HAIKU_NVMM / "generated.x86_64/haiku-nightly.image"
-HAIKU_HPKG = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg"
-BFS_SHELL = HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell"
+BASE_IMAGE = _env_path(
+    "RENKU_TEST_BASE_IMAGE", HAIKU_NVMM / "generated.x86_64/haiku-nightly.image"
+)
+HAIKU_HPKG = _env_path(
+    "RENKU_TEST_HAIKU_HPKG",
+    HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg",
+)
+BFS_SHELL = _env_path(
+    "RENKU_TEST_BFS_SHELL",
+    HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell",
+)
 HAIKU_GCC = HAIKU_NVMM / "generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc"
 DEVEL_LIB = (
     HAIKU_NVMM
@@ -41,8 +56,10 @@ RSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/rsl-agent"
 WL_DEMO = VMM_ROOT / "target/wl_demo"
 BOOTSTRAP_INITRD = VMM_ROOT / "target/rsl-bootstrap.cpio.gz"
 
-LINUX_KERNEL = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
-LINUX_DISK = VMM_ROOT / "kernels/ubuntu-jammy.ext4"
+LINUX_KERNEL = _env_path(
+    "RENKU_TEST_LINUX_KERNEL", VMM_ROOT / "kernels/vmlinux-6.6.14"
+).resolve()
+LINUX_DISK = _env_path("RENKU_TEST_LINUX_DISK", VMM_ROOT / "kernels/ubuntu-jammy.ext4")
 
 # Standard Haiku UserBootscript preamble that locates and mounts the secondary
 # `vmm-data` BFS disk and sets DATA_DIR.

@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "Space-separated QEMU E2E suite names (empty = all suites)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -254,6 +260,63 @@ jobs:
             target/rsl-${{ steps.version.outputs.version }}-1-x86_64.hpkg
             target/rsl-${{ steps.version.outputs.version }}-1-x86_64.hpkg.sha256
           if-no-files-found: error
+
+      - name: Upload cross-compiled E2E test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsl-renku-x86_64-test-bins
+          retention-days: 3
+          path: |
+            target/x86_64-unknown-haiku/release/vmm-cli
+            target/x86_64-unknown-haiku/release/rsld
+            target/x86_64-unknown-haiku/release/rsl
+            target/x86_64-unknown-haiku/release/rsl-gui
+            target/x86_64-unknown-haiku/release/gui-verifier
+            target/x86_64-unknown-linux-musl/release/rsl-agent
+            target/rsl-bootstrap.cpio.gz
+          if-no-files-found: error
+
+  qemu-e2e:
+    name: QEMU Nested-SVM E2E Testbed
+    needs: package-renku-x86_64
+    if: vars.RSL_ENABLE_QEMU_E2E == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, x64, kvm]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download cross-compiled E2E test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rsl-renku-x86_64-test-bins
+          path: target
+
+      - name: Mark downloaded test binaries executable
+        run: |
+          chmod +x \
+            target/x86_64-unknown-haiku/release/vmm-cli \
+            target/x86_64-unknown-haiku/release/rsld \
+            target/x86_64-unknown-haiku/release/rsl \
+            target/x86_64-unknown-haiku/release/rsl-gui \
+            target/x86_64-unknown-haiku/release/gui-verifier \
+            target/x86_64-unknown-linux-musl/release/rsl-agent
+
+      - name: Run QEMU E2E suites
+        env:
+          E2E_SUITES: ${{ github.event.inputs.suites || '' }}
+        run: |
+          set -euo pipefail
+          set -f
+          read -r -a suite_args <<< "${E2E_SUITES}"
+          python3 scripts/run_testbed.py --junit target/testbed-junit.xml -- "${suite_args[@]}"
+
+      - name: Upload E2E JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsl-qemu-e2e-junit
+          path: target/testbed-junit.xml
+          if-no-files-found: ignore
 
   release:
     name: Tag & Publish GitHub Release

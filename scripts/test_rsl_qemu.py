@@ -63,6 +63,13 @@ fi
 
 LOG="$DATA_DIR/test.log"
 exec >"$LOG" 2>&1
+RSLD_PID=""
+cleanup() {
+    [ -n "$RSLD_PID" ] && kill -TERM "$RSLD_PID" 2>/dev/null || true
+    sync
+    shutdown -q
+}
+trap cleanup EXIT
 set -e
 cd "$DATA_DIR"
 
@@ -92,14 +99,16 @@ echo "=== STEP 2: Starting rsld daemon ==="
     --vmm-cli ./vmm-cli \
     --kernel ./vmlinux-6.6.14 \
     --disk ./ubuntu-jammy.ext4 \
+    --memory 512 \
+    --no-save-autostart \
     --share /boot \
-    --socket /tmp/rsld.sock \
+    --socket /tmp/rsld-e2e.sock \
     --vmm-log "$DATA_DIR/vmm.log" \
     --idle-timeout 30 &
 RSLD_PID=$!
 
-i=0; while [ $i -lt 50 ]; do [ -S /tmp/rsld.sock ] && break; sleep 0.1; i=$((i+1)); done
-export RSL_SOCKET=/tmp/rsld.sock
+i=0; while [ $i -lt 50 ]; do [ -S /tmp/rsld-e2e.sock ] && break; sleep 0.1; i=$((i+1)); done
+export RSL_SOCKET=/tmp/rsld-e2e.sock
 
 ./rsl --status </dev/null
 
@@ -283,7 +292,7 @@ def main() -> int:
                 "-enable-kvm",
                 "-cpu", "host,+svm",
                 "-smp", "4",
-                "-m", "2048",
+                "-m", "4096",
                 "-drive", f"file={haiku_img},format=raw,if=virtio",
                 "-drive", f"file={data_img},format=raw,if=virtio",
                 "-display", "none",

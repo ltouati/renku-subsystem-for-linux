@@ -59,6 +59,7 @@ cd "$DATA_DIR"
 
 echo "=== STEP 1: Import 64 MiB ext4 into DistroRegistry as 'testvm' (64 GiB thin QCOW2) ==="
 ./rsl --import testvm ./small64m.ext4 --disk-size-gb 64 --memory 512 --cpus 2
+./rsl --set-default testvm
 LIST_OUT=$(./rsl --list)
 echo "$LIST_OUT"
 echo "$LIST_OUT" | grep -q "testvm" && echo "TEST_DISTRO_IMPORT_LIST_OK"

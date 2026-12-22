@@ -818,6 +818,8 @@ pub fn ensure_disk_provisioned(cfg: &ProvisionConfig) -> anyhow::Result<Provisio
         .arg(&cfg.bootstrap_initrd)
         .arg("--disk")
         .arg(&tmp_disk)
+        .arg("--disk-format")
+        .arg("qcow2")
         .arg("--memory")
         .arg(cfg.memory_mib.max(256).to_string())
         .arg("--cpus")
@@ -1061,19 +1063,23 @@ mod tests {
         fs::write(&agent, b"a").unwrap();
         fs::write(&tar, b"t").unwrap();
 
-        // 1. Mock vmm-cli that verifies staged files exist & writes .provision_ok.
+        // 1. Mock vmm-cli that verifies staged files exist, --disk-format qcow2 is passed
+        //    (required because the temp file ends in `.qcow2.tmp`), & writes .provision_ok.
         let mock_vmm = dir.path().join("mock-vmm-cli");
         fs::write(
             &mock_vmm,
             r#"#!/bin/sh
 set -e
 STAGE=""
+DISK_FMT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --share) STAGE="${2#stage:}"; shift 2 ;;
+        --disk-format) DISK_FMT="$2"; shift 2 ;;
         *) shift ;;
     esac
 done
+[ "$DISK_FMT" = "qcow2" ]
 [ -f "$STAGE/rootfs.tar.gz" ]
 [ -f "$STAGE/rsl-agent" ]
 echo "OK" > "$STAGE/.provision_ok"

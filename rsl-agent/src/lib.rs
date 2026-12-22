@@ -951,6 +951,11 @@ pub fn augment_browser_gpu_args(argv: &[String], has_hw_venus: bool) -> Vec<Stri
     if !has_flag("--enable-unsafe-webgpu") {
         out.push("--enable-unsafe-webgpu".to_string());
     }
+    // Use V4L2 (/dev/video0 RSL Webcam) directly rather than org.freedesktop.portal.Camera
+    // (which rsl-screencast-portal does not implement, causing a black camera preview in Meet).
+    if !has_flag("--disable-features") {
+        out.push("--disable-features=WebRtcPipeWireCamera".to_string());
+    }
     if has_hw_venus {
         // Route ANGLE through Mesa Zink -> hardware VirtIO-GPU Venus so
         // glReadPixels uses HOST_CACHED (WB) staging buffers while Ozone Wayland
@@ -1896,6 +1901,7 @@ mod tests {
             vec![
                 "/usr/bin/google-chrome-stable",
                 "--enable-unsafe-webgpu",
+                "--disable-features=WebRtcPipeWireCamera",
                 "--enable-unsafe-swiftshader",
                 "https://example.com",
             ]
@@ -1907,6 +1913,7 @@ mod tests {
             vec![
                 "/usr/bin/google-chrome-stable",
                 "--enable-unsafe-webgpu",
+                "--disable-features=WebRtcPipeWireCamera",
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
                 "--use-angle=gl",
@@ -1925,6 +1932,7 @@ mod tests {
         let custom = vec![
             "chromium".to_string(),
             "--enable-unsafe-webgpu".to_string(),
+            "--disable-features=WebRtcPipeWireCamera".to_string(),
             "--enable-unsafe-swiftshader".to_string(),
         ];
         assert_eq!(augment_browser_gpu_args(&custom, false), custom);

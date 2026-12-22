@@ -530,22 +530,16 @@ fn main() -> std::io::Result<()> {
         {
             use std::os::unix::process::CommandExt;
             let pulse_dir = xdg_runtime_dir.join("pulse");
-            let _ = fs::create_dir_all(&pulse_dir);
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&pulse_dir, fs::Permissions::from_mode(0o700));
-            }
+            let pulse_sock = prepare_pulse_runtime_dir(&pulse_dir);
             if let Some(ref u) = default_user {
                 use std::ffi::CString;
                 use std::os::unix::ffi::OsStrExt;
                 if let Ok(c) = CString::new(pulse_dir.as_os_str().as_bytes()) {
                     unsafe {
-                        let _ = libc::chown(c.as_ptr(), u.uid as libc::uid_t, u.gid as libc::gid_t);
+                        let _ = libc::lchown(c.as_ptr(), u.uid as libc::uid_t, u.gid as libc::gid_t);
                     }
                 }
             }
-            let pulse_sock = pulse_dir.join("native");
-            let _ = fs::remove_file(&pulse_sock);
             let mut pa_cmd = Command::new("/usr/bin/pulseaudio");
             pa_cmd.args([
                 "--daemonize=no",
@@ -1125,6 +1119,28 @@ fn spawn_xwayland_composite_redirector(
     });
 }
 
+/// Prepare `$XDG_RUNTIME_DIR/pulse` with `0700` permissions and remove any
+/// stale `native` socket or `pid` file left behind by an unclean VM shutdown
+/// so `pulseaudio` does not abort with `pa_pid_file_create() failed`.
+#[cfg(target_os = "linux")]
+fn prepare_pulse_runtime_dir(pulse_dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(pulse_dir)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(pulse_dir);
+    }
+    let _ = fs::create_dir_all(pulse_dir);
+    if let Ok(meta) = fs::symlink_metadata(pulse_dir)
+        && meta.file_type().is_dir()
+    {
+        let _ = fs::set_permissions(pulse_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_file(pulse_dir.join("native"));
+        let _ = fs::remove_file(pulse_dir.join("pid"));
+    }
+    pulse_dir.join("native")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{should_resize_root, sync_agent_binary};
@@ -1194,6 +1210,50 @@ mod tests {
         assert_eq!(&bytes[27..29], &16u16.to_be_bytes());
         assert_eq!(&bytes[29..45], &cookie);
         assert_eq!(bytes.len(), 45);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_prepare_pulse_runtime_dir_clears_stale_pid_and_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rsl-pulse-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pulse_dir = dir.join("pulse");
+        fs::create_dir_all(&pulse_dir).unwrap();
+        let stale_sock = pulse_dir.join("native");
+        let stale_pid = pulse_dir.join("pid");
+        fs::write(&stale_sock, b"").unwrap();
+        fs::write(&stale_pid, b"87\n").unwrap();
+
+        let sock = super::prepare_pulse_runtime_dir(&pulse_dir);
+        assert_eq!(sock, stale_sock);
+        assert_eq!(
+            fs::metadata(&pulse_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!stale_sock.exists(), "stale native socket must be removed");
+        assert!(!stale_pid.exists(), "stale pid file must be removed");
+
+        // Verify a symlink at pulse_dir is unlinked and replaced rather than followed.
+        let victim = dir.join("victim");
+        fs::write(&victim, b"secret").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_dir_all(&pulse_dir).unwrap();
+        std::os::unix::fs::symlink(&victim, &pulse_dir).unwrap();
+
+        let _ = super::prepare_pulse_runtime_dir(&pulse_dir);
+        assert!(
+            fs::symlink_metadata(&pulse_dir).unwrap().file_type().is_dir(),
+            "symlink at pulse_dir must be replaced with a real directory"
+        );
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "symlink target permissions must not be modified"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
