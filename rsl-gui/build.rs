@@ -68,14 +68,14 @@ fn find_in_path(name: &str) -> Option<String> {
 }
 
 fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
-    // OUT_DIR is typically .../target/<triple>/<profile>/build/<crate>-<hash>/out
+    // Handles both legacy (.../<profile>/build/<crate>-<hash>/out) and
+    // newer nightly (.../<profile>/build/<crate>/<hash>/out) Cargo layouts.
     let profile = env::var("PROFILE").ok()?;
-    let candidate = out_dir.ancestors().nth(3)?;
-    if candidate.file_name().and_then(|s| s.to_str()) == Some(profile.as_str()) {
-        Some(candidate.to_path_buf())
-    } else {
-        None
-    }
+    out_dir
+        .ancestors()
+        .skip(1)
+        .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(profile.as_str()))
+        .map(Path::to_path_buf)
 }
 
 fn main() {
