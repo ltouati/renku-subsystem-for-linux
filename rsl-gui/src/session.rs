@@ -2,7 +2,7 @@
 //! Core `rsl-gui` protocol session: Unix/TCP listener, `rsl-proto` framing, IVSHMEM zero-copy
 //! frame blitting, `FrameAck` pacing, live keymap sync, and echo-suppressed clipboard sync.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -18,15 +18,53 @@ const MAX_SHM_COPY_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_VENUS_SCANOUT_SOCK: &str = "/tmp/rsl-venus-scanout.sock";
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 
+/// ABI-frozen prefix of `struct venus_rsp_hello` (192 bytes, `venus_protocol.h`).
+#[repr(C)]
+struct VenusRspHello {
+    protocol_version: u32,
+    server_features: u32,
+    max_contexts: u32,
+    vk_api_version: u32,
+    vk_driver_version: u32,
+    vk_vendor_id: u32,
+    vk_device_id: u32,
+    vk_device_type: u32,
+    device_name: [u8; 128],
+    backend_name: [u8; 32],
+}
+
+const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+const PCI_VENDOR_INTEL: u32 = 0x8086;
+
+/// Returns `false` for Intel Gen7/Gen7.5 (Ivybridge/Haswell) GPUs whose `anv`
+/// Vulkan 1.2 driver uses 32-bit aliasing PPGTT and corrupts cross-process
+/// `VK_KHR_external_memory_fd` dma-buf imports under multi-buffer Chrome/WebGL.
+fn is_gpu_dmabuf_safe(vk_vendor_id: u32, vk_api_version: u32, device_name: &str) -> bool {
+    if vk_vendor_id == PCI_VENDOR_INTEL {
+        if vk_api_version < VK_API_VERSION_1_3 {
+            return false;
+        }
+        let upper = device_name.to_ascii_uppercase();
+        if upper.contains("HSW")
+            || upper.contains("HASWELL")
+            || upper.contains("IVB")
+            || upper.contains("IVYBRIDGE")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Client to `vmm`'s Venus scanout bridge + lightweight Venus channel registration
 /// so `app_server`'s `venus_validate_layer_buffer(scanout_token, rsl_gui_pid)` succeeds.
 struct VenusScanoutClient {
     sock_path: PathBuf,
     stream: Option<UnixStream>,
-    cache: HashMap<(u32, u32, u32, u32, u32), u32>,
     venus_dl: *mut std::ffi::c_void,
     venus_client: *mut std::ffi::c_void,
     venus_disconnect: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    force_unsafe_gpu: bool,
     #[cfg(test)]
     bypass_venus_channel: bool,
 }
@@ -50,7 +88,7 @@ impl Drop for VenusScanoutClient {
 }
 
 impl VenusScanoutClient {
-    fn new(override_sock: Option<PathBuf>) -> Self {
+    fn new(override_sock: Option<PathBuf>, force_unsafe_gpu: bool) -> Self {
         #[cfg(test)]
         let bypass_venus_channel = override_sock.is_some();
         let sock_path = override_sock
@@ -64,10 +102,10 @@ impl VenusScanoutClient {
         Self {
             sock_path,
             stream: None,
-            cache: HashMap::new(),
             venus_dl: std::ptr::null_mut(),
             venus_client: std::ptr::null_mut(),
             venus_disconnect: None,
+            force_unsafe_gpu,
             #[cfg(test)]
             bypass_venus_channel,
         }
@@ -102,6 +140,7 @@ impl VenusScanoutClient {
         ) -> std::ffi::c_int;
         let conn_ptr = unsafe { libc::dlsym(dl, c"venus_client_connect".as_ptr()) };
         let disc_ptr = unsafe { libc::dlsym(dl, c"venus_client_disconnect".as_ptr()) };
+        let info_ptr = unsafe { libc::dlsym(dl, c"venus_client_info".as_ptr()) };
         if conn_ptr.is_null() || disc_ptr.is_null() {
             unsafe { libc::dlclose(dl) };
             return false;
@@ -109,11 +148,41 @@ impl VenusScanoutClient {
         let connect: FnConnect = unsafe { std::mem::transmute(conn_ptr) };
         let disconnect: unsafe extern "C" fn(*mut std::ffi::c_void) =
             unsafe { std::mem::transmute(disc_ptr) };
+        let get_info: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> *const VenusRspHello> =
+            if info_ptr.is_null() {
+                None
+            } else {
+                Some(unsafe {
+                    std::mem::transmute::<
+                        *mut std::ffi::c_void,
+                        unsafe extern "C" fn(*mut std::ffi::c_void) -> *const VenusRspHello,
+                    >(info_ptr)
+                })
+            };
 
         let mut client: *mut std::ffi::c_void = std::ptr::null_mut();
         for sock in [c"/var/run/venus/renku-venus.sock", c"/tmp/renku-venus.sock"] {
             let rc = unsafe { connect(sock.as_ptr(), c"rsl-gui-dmabuf".as_ptr(), &mut client) };
             if rc == 0 && !client.is_null() {
+                if !self.force_unsafe_gpu
+                    && let Some(info_fn) = get_info
+                {
+                    let info = unsafe { info_fn(client) };
+                    if !info.is_null() {
+                        let hi = unsafe { &*info };
+                        let nul = hi
+                            .device_name
+                            .iter()
+                            .position(|&b| b == 0)
+                            .unwrap_or(hi.device_name.len());
+                        let dev_name = String::from_utf8_lossy(&hi.device_name[..nul]);
+                        if !is_gpu_dmabuf_safe(hi.vk_vendor_id, hi.vk_api_version, &dev_name) {
+                            unsafe { disconnect(client) };
+                            unsafe { libc::dlclose(dl) };
+                            return false;
+                        }
+                    }
+                }
                 self.venus_dl = dl;
                 self.venus_client = client;
                 self.venus_disconnect = Some(disconnect);
@@ -139,10 +208,6 @@ impl VenusScanoutClient {
         stride: u32,
         drm_format: u32,
     ) -> Option<u32> {
-        let key = (res_id, width, height, stride, drm_format);
-        if let Some(&tok) = self.cache.get(&key) {
-            return Some(tok);
-        }
         if !self.ensure_venus_channel() {
             return None;
         }
@@ -185,10 +250,6 @@ impl VenusScanoutClient {
         let rc = i32::from_le_bytes([rsp[0], rsp[1], rsp[2], rsp[3]]);
         let tok = u32::from_le_bytes([rsp[4], rsp[5], rsp[6], rsp[7]]);
         if rc == 0 && tok != 0 {
-            if self.cache.len() >= 128 {
-                self.cache.clear();
-            }
-            self.cache.insert(key, tok);
             Some(tok)
         } else {
             None
@@ -534,9 +595,13 @@ impl GuiSession {
             seq: attached_shm as u32,
         });
 
-        let mut scanout_client = VenusScanoutClient::new(self.scanout_sock_override.clone());
+        let dmabuf_env = std::env::var("RENKU_RSL_DMABUF").ok();
+        let dmabuf_force = dmabuf_env.as_deref() == Some("force");
         let dmabuf_opt_in = self.scanout_sock_override.is_some()
-            || std::env::var("RENKU_RSL_DMABUF").is_ok_and(|v| v == "1");
+            || dmabuf_env.as_deref() == Some("1")
+            || dmabuf_force;
+        let mut scanout_client =
+            VenusScanoutClient::new(self.scanout_sock_override.clone(), dmabuf_force);
         let dmabuf_enabled = dmabuf_opt_in
             && self.backend.supports_3d_overlay()
             && scanout_client.is_available();
@@ -1382,5 +1447,41 @@ mod tests {
         let _ = scanout_thread.join();
         let _ = std::fs::remove_file(&gui_sock);
         let _ = std::fs::remove_file(&scanout_sock);
+    }
+
+    #[test]
+    fn venus_rsp_hello_abi_size_and_gpu_dmabuf_guard() {
+        assert_eq!(std::mem::size_of::<VenusRspHello>(), 192);
+        let vk_1_2 = (1 << 22) | (2 << 12) | 318;
+        let vk_1_3 = (1 << 22) | (3 << 12);
+        let vk_1_4 = (1 << 22) | (4 << 12) | 318;
+
+        // Intel Haswell / Ivybridge must be rejected (32-bit aliasing PPGTT anv bugs)
+        assert!(!is_gpu_dmabuf_safe(
+            0x8086,
+            vk_1_2,
+            "Intel(R) Iris(R) Pro Graphics P5200 (HSW GT3)"
+        ));
+        assert!(!is_gpu_dmabuf_safe(
+            0x8086,
+            vk_1_3,
+            "Intel(R) HD Graphics 4000 (IVB GT2)"
+        ));
+        // Modern Intel Gen12+ / NVIDIA / AMD are safe
+        assert!(is_gpu_dmabuf_safe(
+            0x8086,
+            vk_1_3,
+            "Intel(R) Iris(R) Xe Graphics (TGL GT2)"
+        ));
+        assert!(is_gpu_dmabuf_safe(
+            0x10DE,
+            vk_1_4,
+            "NVIDIA GeForce RTX 3050 (NVK GA107)"
+        ));
+        assert!(is_gpu_dmabuf_safe(
+            0x1002,
+            vk_1_3,
+            "AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)"
+        ));
     }
 }

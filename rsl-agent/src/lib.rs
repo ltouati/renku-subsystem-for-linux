@@ -1079,6 +1079,13 @@ fn build_base_command(
             if Path::new("/usr/share/vulkan/icd.d/virtio_icd.json").exists() {
                 cmd.env("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/virtio_icd.json");
                 cmd.env("MESA_LOADER_DRIVER_OVERRIDE", "zink");
+                // Keep descriptor-set allocation and queue submission synchronous
+                // so dynamic uniform/vertex buffers are never overwritten in BAR4
+                // while in-flight on the host GPU (eliminates red/magenta/stretched
+                // geometry artifacts and frame rewinds under heavy WebGL loads) and
+                // OOM errors propagate cleanly instead of aborting virgl_render_server.
+                cmd.env("VN_PERF", "no_async_set_alloc,no_async_queue_submit");
+                cmd.env("ZINK_DEBUG", "flushsync");
             }
         } else if Path::new("/usr/share/vulkan/icd.d/lvp_icd.json").exists() {
             cmd.env("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");

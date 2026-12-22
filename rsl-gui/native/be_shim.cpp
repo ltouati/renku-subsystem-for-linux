@@ -3416,7 +3416,17 @@ void be_win_set_icon(BeAppHandle* app, uint32_t wid, const uint8_t* png_bytes, s
 }
 
 uint8_t be_supports_3d_overlay() {
-    return ShimApp::Resolve3DOverlayFns(nullptr, nullptr) ? 1 : 0;
+    if (!ShimApp::Resolve3DOverlayFns(nullptr, nullptr)) return 0;
+    BScreen screen(B_MAIN_SCREEN_ID);
+    if (!screen.IsValid()) return 0;
+    accelerant_device_info adi;
+    memset(&adi, 0, sizeof(adi));
+    if (screen.GetDeviceInfo(&adi) != B_OK) return 0;
+    adi.name[sizeof(adi.name) - 1] = '\0';
+    adi.chipset[sizeof(adi.chipset) - 1] = '\0';
+    return (strstr(adi.name, "Venus") != nullptr || strstr(adi.chipset, "venus") != nullptr)
+               ? 1
+               : 0;
 }
 
 uint8_t be_win_set_3d_overlay(BeAppHandle* app, uint32_t wid, uint32_t scanout_token,
