@@ -1028,11 +1028,16 @@ pub fn augment_browser_gpu_args(
                 out.push(arg.to_string());
             }
         }
-        if has_hw_vaapi && !has_flag("--enable-features") {
-            out.push(
-                "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks"
-                    .to_string(),
-            );
+        if has_hw_vaapi {
+            if !has_flag("--enable-features") {
+                out.push(
+                    "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks"
+                        .to_string(),
+                );
+            }
+            if !has_flag("--render-node-override") {
+                out.push("--render-node-override=/dev/dri/renderD128".to_string());
+            }
         }
     } else if !has_flag("--enable-unsafe-swiftshader") && !has_flag("--ignore-gpu-blocklist") {
         out.push("--enable-unsafe-swiftshader".to_string());
@@ -2006,6 +2011,7 @@ mod tests {
                 "--use-angle=gl",
                 "--enable-gpu-rasterization",
                 "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks",
+                "--render-node-override=/dev/dri/renderD128",
                 "https://example.com",
             ]
         );

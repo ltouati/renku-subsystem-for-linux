@@ -274,6 +274,8 @@ def main(argv: list[str] | None = None) -> int:
             "--enable-gpu-rasterization",
             "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks",
         ]
+        if args.use_rsl_vaapi and Path("/dev/dri/renderD128").exists():
+            cmd.append("--render-node-override=/dev/dri/renderD128")
         if args.headless:
             cmd.append("--headless=new")
         cmd.append(url)
