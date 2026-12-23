@@ -251,16 +251,8 @@ impl HostInteropExecutor for RenkuHostExecutor {
         body: &str,
         urgency: u8,
     ) -> Result<(), String> {
-        let notify_type = match urgency {
-            2 => "error",
-            0 => "information",
-            _ => "important",
-        };
         let mut cmd = Command::new("/boot/system/bin/notify");
-        cmd.args(["--type", notify_type, "--app", app_name, "--title", summary]);
-        if !body.is_empty() {
-            cmd.args(["--", body]);
-        }
+        cmd.args(build_notify_args(app_name, summary, body, urgency));
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -274,6 +266,35 @@ impl HostInteropExecutor for RenkuHostExecutor {
             Err(format!("notify exited with {status}"))
         }
     }
+}
+
+/// Build CLI arguments for RenkuOS `/boot/system/bin/notify`.
+///
+/// RenkuOS `notify` uses `--group` (not `--app`) and rejects `--` as an
+/// unrecognized option. To prevent option injection (e.g. `--onClickApp`) when
+/// `body` starts with `-`, we prefix it with a single space.
+fn build_notify_args(app_name: &str, summary: &str, body: &str, urgency: u8) -> Vec<String> {
+    let notify_type = match urgency {
+        2 => "error",
+        0 => "information",
+        _ => "important",
+    };
+    let mut args = vec![
+        "--type".to_string(),
+        notify_type.to_string(),
+        "--group".to_string(),
+        app_name.to_string(),
+        "--title".to_string(),
+        summary.to_string(),
+    ];
+    if !body.is_empty() {
+        if body.starts_with('-') {
+            args.push(format!(" {body}"));
+        } else {
+            args.push(body.to_string());
+        }
+    }
+    args
 }
 
 /// Dispatch one `InteropRequest` through strict validation and `executor`.
@@ -893,5 +914,26 @@ mod tests {
             &spy,
         );
         assert!(matches!(err, InteropResponse::Error { .. }));
+    }
+
+    #[test]
+    fn test_build_notify_args_uses_group_and_neutralizes_leading_dash() {
+        let normal = build_notify_args("RSL", "Done", "All green", 0);
+        assert_eq!(
+            normal,
+            vec!["--type", "information", "--group", "RSL", "--title", "Done", "All green"]
+        );
+
+        let injected = build_notify_args("RSL", "Alert", "--onClickApp=evil", 2);
+        assert_eq!(
+            injected,
+            vec!["--type", "error", "--group", "RSL", "--title", "Alert", " --onClickApp=evil"]
+        );
+
+        let empty_body = build_notify_args("RSL", "Ping", "", 1);
+        assert_eq!(
+            empty_body,
+            vec!["--type", "important", "--group", "RSL", "--title", "Ping"]
+        );
     }
 }
