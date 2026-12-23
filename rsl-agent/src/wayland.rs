@@ -80,6 +80,7 @@ const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 
 // Wayland xdg_toplevel states & decoration modes (xdg_wm_base v2)
+const XDG_TOPLEVEL_STATE_MAXIMIZED: u32 = 1;
 const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
 const XDG_TOPLEVEL_STATE_TILED_LEFT: u32 = 5;
 const XDG_TOPLEVEL_STATE_TILED_RIGHT: u32 = 6;
@@ -5304,11 +5305,13 @@ impl WaylandClient {
                     self.send_wl(ent.finish())?;
                 }
                 let serial = self.next_serial();
-                let mut states = Vec::with_capacity(20);
+                let mut states = Vec::with_capacity(24);
+                states.extend_from_slice(&XDG_TOPLEVEL_STATE_MAXIMIZED.to_le_bytes());
                 states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
-                // Always advertise all four TILED states (xdg_wm_base v2) so Chrome/GTK/Firefox
-                // never allocate invisible CSD drop-shadow margins around opaque RenkuOS windows
-                // (especially on zero-copy DMA-BUF underlays where app_server scans from (0,0)).
+                // Always advertise MAXIMIZED + all four TILED states (xdg_wm_base v2) so Chrome
+                // (whose custom frame only drops its ~12px transparent CSD drop-shadow insets
+                // when MAXIMIZED is set) and GTK/Firefox render flush to (0,0) with no black
+                // shadow border on opaque RenkuOS DMA-BUF underlays.
                 states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_LEFT.to_le_bytes());
                 states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_RIGHT.to_le_bytes());
                 states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_TOP.to_le_bytes());
@@ -5563,9 +5566,10 @@ impl WaylandClient {
                 let surf_id = tl.surface_id;
 
                 if tl_id < WL_SERVER_ID_START {
-                    // Always advertise all four TILED states (xdg_wm_base v2) so Chrome/GTK3/Firefox
-                    // never re-introduce invisible CSD shadow margins on focus/activation configures.
-                    let mut states = Vec::with_capacity(20);
+                    // Always advertise MAXIMIZED + all four TILED states (xdg_wm_base v2) so Chrome
+                    // keeps 0px CSD shadow insets on resize and focus/activation configures.
+                    let mut states = Vec::with_capacity(24);
+                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_MAXIMIZED.to_le_bytes());
                     if active {
                         states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
                     }
