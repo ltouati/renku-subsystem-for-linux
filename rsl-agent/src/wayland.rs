@@ -5304,8 +5304,15 @@ impl WaylandClient {
                     self.send_wl(ent.finish())?;
                 }
                 let serial = self.next_serial();
-                let mut states = Vec::with_capacity(4);
+                let mut states = Vec::with_capacity(20);
                 states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                // Always advertise all four TILED states (xdg_wm_base v2) so Chrome/GTK/Firefox
+                // never allocate invisible CSD drop-shadow margins around opaque RenkuOS windows
+                // (especially on zero-copy DMA-BUF underlays where app_server scans from (0,0)).
+                states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_LEFT.to_le_bytes());
+                states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_RIGHT.to_le_bytes());
+                states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_TOP.to_le_bytes());
+                states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_BOTTOM.to_le_bytes());
                 let mut tc = WlMsgWriter::new(tl_id, 0);
                 tc.i32(0).i32(0).array(&states);
                 self.send_wl(tc.finish())?;
@@ -5556,19 +5563,16 @@ impl WaylandClient {
                 let surf_id = tl.surface_id;
 
                 if tl_id < WL_SERVER_ID_START {
-                    // Advertise all four TILED states (xdg_wm_base v2) when sending an explicit
-                    // host window size so GTK3/Firefox strictly honors (width, height) and drops
-                    // invisible CSD shadow margins instead of ignoring non-interactive configures.
+                    // Always advertise all four TILED states (xdg_wm_base v2) so Chrome/GTK3/Firefox
+                    // never re-introduce invisible CSD shadow margins on focus/activation configures.
                     let mut states = Vec::with_capacity(20);
                     if active {
                         states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
                     }
-                    if width > 0 && height > 0 {
-                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_LEFT.to_le_bytes());
-                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_RIGHT.to_le_bytes());
-                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_TOP.to_le_bytes());
-                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_BOTTOM.to_le_bytes());
-                    }
+                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_LEFT.to_le_bytes());
+                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_RIGHT.to_le_bytes());
+                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_TOP.to_le_bytes());
+                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_BOTTOM.to_le_bytes());
                     let scale = self.surface_scale(surf_id);
                     let log_w = if width > 0 {
                         (width as f32 / scale).round().max(1.0) as u32
