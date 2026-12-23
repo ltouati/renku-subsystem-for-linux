@@ -18,20 +18,72 @@ def _env_path(var: str, default: Path) -> Path:
     return Path(val) if val else default
 
 
+def resolve_renku_branch_worktree(haiku_repo: Path, branch: str) -> Path:
+    """Resolve a git branch name (or worktree path) in `haiku_repo` to its worktree directory."""
+    candidate = Path(branch)
+    if candidate.is_dir() and (candidate / "generated.x86_64").is_dir():
+        return candidate
+
+    res = subprocess.run(
+        ["git", "-C", str(haiku_repo), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Failed to list git worktrees in {haiku_repo}: {res.stderr.strip()}"
+        )
+
+    worktrees: list[tuple[Path, str]] = []
+    cur_path: Path | None = None
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_path = Path(line[len("worktree ") :].strip())
+        elif line.startswith("branch ") and cur_path is not None:
+            ref = line[len("branch ") :].strip()
+            short = ref.removeprefix("refs/heads/")
+            worktrees.append((cur_path, short))
+
+    # Exact branch match first, then '_'/'-' normalized match (e.g. renku_reverse_venus -> renku-reverse-venus).
+    for wt_path, wt_branch in worktrees:
+        if wt_branch == branch:
+            return wt_path
+    norm = branch.replace("_", "-")
+    for wt_path, wt_branch in worktrees:
+        if wt_branch.replace("_", "-") == norm:
+            return wt_path
+
+    available = ", ".join(f"{b} ({p})" for p, b in worktrees) or "(none)"
+    raise RuntimeError(
+        f"No checked-out git worktree for branch '{branch}' in {haiku_repo}. "
+        f"Available worktrees: {available}"
+    )
+
+
 VMM_ROOT = Path(__file__).resolve().parent.parent
 HAIKU_ROOT = VMM_ROOT.parent
 HAIKU_NVMM = _env_path("RENKU_SYSROOT", HAIKU_ROOT / "haiku-nvmm")
 
+_RENKU_BRANCH = os.environ.get("RENKU_TEST_BRANCH", "").strip()
+HAIKU_IMAGE_ROOT = (
+    resolve_renku_branch_worktree(HAIKU_NVMM, _RENKU_BRANCH)
+    if _RENKU_BRANCH
+    else HAIKU_NVMM
+)
+
 BASE_IMAGE = _env_path(
-    "RENKU_TEST_BASE_IMAGE", HAIKU_NVMM / "generated.x86_64/haiku-nightly.image"
+    "RENKU_TEST_BASE_IMAGE", HAIKU_IMAGE_ROOT / "generated.x86_64/haiku-nightly.image"
 )
 HAIKU_HPKG = _env_path(
     "RENKU_TEST_HAIKU_HPKG",
-    HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg",
+    HAIKU_IMAGE_ROOT
+    / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg",
 )
 BFS_SHELL = _env_path(
     "RENKU_TEST_BFS_SHELL",
-    HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell",
+    HAIKU_IMAGE_ROOT
+    / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell",
 )
 HAIKU_GCC = HAIKU_NVMM / "generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc"
 DEVEL_LIB = (

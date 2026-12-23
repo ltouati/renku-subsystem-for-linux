@@ -130,27 +130,50 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+const NVMM_DEVICE_PATHS: &[&str] = &["/dev/misc/nvmm", "/dev/nvmm"];
+
+fn check_nvmm_paths(paths: &[&Path], is_renku_os: bool) -> DoctorCheck {
+    for &nvmm_path in paths {
+        if nvmm_path.exists() {
+            return match fs::OpenOptions::new().read(true).open(nvmm_path) {
+                Ok(_) => DoctorCheck {
+                    name: "nvmm".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!("{} accessible", nvmm_path.display()),
+                },
+                Err(e) => DoctorCheck {
+                    name: "nvmm".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("{} error: {e}", nvmm_path.display()),
+                },
+            };
+        }
+    }
+    if is_renku_os {
+        DoctorCheck {
+            name: "nvmm".to_string(),
+            status: CheckStatus::Fail,
+            detail: "/dev/misc/nvmm (and /dev/nvmm) not found".to_string(),
+        }
+    } else {
+        DoctorCheck {
+            name: "nvmm".to_string(),
+            status: CheckStatus::Warn,
+            detail: "/dev/misc/nvmm absent (non-RenkuOS host)".to_string(),
+        }
+    }
+}
+
 /// Run host + live guest RSL diagnostics against `sock`.
 #[must_use]
 pub fn run_doctor(sock: &Path, kernel_path: Option<&Path>) -> DoctorReport {
     let mut report = DoctorReport::default();
 
-    // 1. NVMM hypervisor device
-    let nvmm_path = Path::new("/dev/nvmm");
-    if nvmm_path.exists() {
-        match fs::OpenOptions::new().read(true).write(true).open(nvmm_path) {
-            Ok(_) => report.push("nvmm", CheckStatus::Pass, "/dev/nvmm accessible (rw)"),
-            Err(e) => report.push("nvmm", CheckStatus::Fail, format!("/dev/nvmm error: {e}")),
-        }
-    } else if cfg!(target_os = "haiku") {
-        report.push("nvmm", CheckStatus::Fail, "/dev/nvmm not found");
-    } else {
-        report.push(
-            "nvmm",
-            CheckStatus::Warn,
-            "/dev/nvmm absent (non-RenkuOS host)",
-        );
-    }
+    // 1. NVMM hypervisor device (/dev/misc/nvmm on RenkuOS, /dev/nvmm fallback)
+    let nvmm_paths: Vec<&Path> = NVMM_DEVICE_PATHS.iter().map(Path::new).collect();
+    report
+        .checks
+        .push(check_nvmm_paths(&nvmm_paths, cfg!(target_os = "haiku")));
 
     // 2. Kernel & VA-API driver assets
     match kernel_path {
@@ -376,5 +399,21 @@ mod tests {
         assert!(json.contains("\"name\":\"nvmm\",\"status\":\"PASS\""));
         assert!(json.contains("no \\\"gpu\\\"\\nsocket"));
         assert!(json.contains("\"summary\":{\"pass\":1,\"warn\":1,\"fail\":1}"));
+    }
+
+    #[test]
+    fn test_check_nvmm_paths_prefers_first_existing_device() {
+        let missing = Path::new("/nonexistent/rsl-nvmm-device");
+        let existing = Path::new("/dev/null");
+
+        let found = check_nvmm_paths(&[missing, existing], true);
+        assert_eq!(found.status, CheckStatus::Pass);
+        assert!(found.detail.contains("/dev/null"));
+
+        let fail_renku = check_nvmm_paths(&[missing], true);
+        assert_eq!(fail_renku.status, CheckStatus::Fail);
+
+        let warn_other = check_nvmm_paths(&[missing], false);
+        assert_eq!(warn_other.status, CheckStatus::Warn);
     }
 }

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import subprocess
 import sys
 import time
@@ -30,6 +31,7 @@ PREFERRED_ORDER = [
     "9p",
     "phase4c",
     "gui",
+    "desktop_polish",
     "webcam_mic",
     "webcam",
     "media_gpu",
@@ -106,13 +108,23 @@ def select_suites(
     return selected
 
 
-def run_suite(name: str, script: Path, timeout_sec: int, verbose: bool) -> SuiteResult:
+def run_suite(
+    name: str,
+    script: Path,
+    timeout_sec: int,
+    verbose: bool,
+    extra_env: dict[str, str] | None = None,
+) -> SuiteResult:
     print(f"\n=== [{name}] Running {script.name} (timeout={timeout_sec}s) ===", flush=True)
     t0 = time.monotonic()
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             [sys.executable, str(script)],
             cwd=str(REPO_ROOT),
+            env=env,
             stdout=None if verbose else subprocess.PIPE,
             stderr=subprocess.STDOUT if not verbose else None,
             text=True,
@@ -226,12 +238,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of retries per failed/timed-out suite (default: 0).",
     )
     parser.add_argument(
+        "--renku-branch",
+        type=str,
+        default="",
+        help=(
+            "Use the haiku-nvmm git worktree for this branch (e.g. renku-reverse-venus) "
+            "for haiku-nightly.image, haiku.hpkg, and bfs_shell."
+        ),
+    )
+    parser.add_argument(
         "--junit",
         type=Path,
         default=None,
         help="Optional path to write a JUnit XML report.",
     )
     args = parser.parse_args(argv)
+
+    extra_env: dict[str, str] = {}
+    if args.renku_branch.strip():
+        extra_env["RENKU_TEST_BRANCH"] = args.renku_branch.strip()
 
     all_suites = discover_suites(include_stress=args.stress)
     if args.list:
@@ -248,12 +273,12 @@ def main(argv: list[str] | None = None) -> int:
     results: list[SuiteResult] = []
     max_retries = max(0, args.retries)
     for name, path in chosen:
-        res = run_suite(name, path, args.timeout, args.verbose)
+        res = run_suite(name, path, args.timeout, args.verbose, extra_env=extra_env)
         attempt = 0
         while not res.passed and attempt < max_retries:
             attempt += 1
             print(f"=== [{name}] Retrying ({attempt}/{max_retries}) ===", flush=True)
-            res = run_suite(name, path, args.timeout, args.verbose)
+            res = run_suite(name, path, args.timeout, args.verbose, extra_env=extra_env)
         results.append(res)
         if args.fail_fast and not res.passed:
             break
