@@ -301,6 +301,50 @@ all_venus_pkgs_at_version() {
     return 0
 }
 
+is_pkg_activated() {
+    local prefix="$1"
+    local act="${PKG_DIR}/administrative/activated-packages"
+    [ -f "$act" ] && grep -qE "^${prefix}-[0-9].*\.hpkg$" "$act"
+}
+
+latest_local_pkg() {
+    local prefix="$1"
+    local f newest=""
+    for f in "${PKG_DIR}/${prefix}"-[0-9]*-x86_64.hpkg; do
+        [ -e "$f" ] || continue
+        newest="$f"
+    done
+    if [ -n "$newest" ]; then
+        ls -1 "${PKG_DIR}/${prefix}"-[0-9]*-x86_64.hpkg 2>/dev/null | sort -V | tail -n 1
+    fi
+}
+
+ensure_venus_host_active() {
+    local shadow
+    for shadow in /boot/system/non-packaged/lib/libvenus_transport.so /boot/system/non-packaged/bin/venus-microvm-launch; do
+        if [ -e "$shadow" ]; then
+            log "WARN: non-packaged file '${shadow}' shadows packaged renku_venus"
+        fi
+    done
+
+    if is_pkg_activated "renku_venus"; then
+        return 0
+    fi
+
+    local local_host
+    local_host="$(latest_local_pkg "renku_venus")"
+    if [ -n "$local_host" ]; then
+        log "WARN: renku_venus host package is deactivated; re-activating $(basename "$local_host")"
+        if [ "$CHECK_ONLY" -eq 0 ]; then
+            pkgman install -y "$local_host"
+            notify_user "Re-activated $(basename "$local_host")"
+        fi
+    else
+        log "WARN: renku_venus host package is not installed; Venus 3D acceleration will be unavailable"
+        notify_user "Warning: renku_venus host package is missing"
+    fi
+}
+
 update_venus() {
     local state_file="${STATE_DIR}/auto-update-venus.tag"
     local recorded_tag=""
@@ -316,6 +360,9 @@ update_venus() {
         log "No renku_venus_guest* packages installed; skipping Venus update (use --venus-vendors to override)."
         return 0
     fi
+
+    # Self-heal if host renku_venus package was deactivated.
+    ensure_venus_host_active
 
     local latest_tag
     if ! latest_tag="$(fetch_latest_tag "$VENUS_REPO")"; then
@@ -342,6 +389,16 @@ update_venus() {
     curl_https -o "${tmp}/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt"
 
     local downloaded=()
+    # If the release also publishes the host renku_venus-*.hpkg, include it atomically.
+    local host_hpkg
+    host_hpkg="$(awk '$2 ~ /^(\*|\.\/)?renku_venus-[0-9].*-x86_64\.hpkg$/ {sub(/^(\*|\.\/)/, "", $2); print $2; exit}' "${tmp}/SHA256SUMS.txt" || true)"
+    if [ -n "$host_hpkg" ]; then
+        log "Downloading host package ${host_hpkg}..."
+        curl_https -o "${tmp}/${host_hpkg}" "${base_url}/${host_hpkg}"
+        verify_sha256_file "${tmp}/SHA256SUMS.txt" "$host_hpkg" "$tmp"
+        downloaded+=("${tmp}/${host_hpkg}")
+    fi
+
     for p in "${pkgs[@]}"; do
         local hpkg="${p}-${ver}-1-x86_64.hpkg"
         log "Downloading ${hpkg}..."
@@ -356,7 +413,7 @@ update_venus() {
     rm -rf "$tmp"
     CURRENT_TMP=""
     log "Renku Venus updated to ${latest_tag} (${pkgs[*]})."
-    notify_user "Updated Renku Venus to ${latest_tag}"
+    notify_user "Updated Renku Venus to ${latest_tag} (reboot to apply)"
     return 0
 }
 
