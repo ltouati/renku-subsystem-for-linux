@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Auto-update RenkuOS RSL and Renku Venus .hpkg packages from GitHub Releases.
+#
+# Dependencies: bash, curl, sha256sum, pkgman, grep, sed, awk (all built into RenkuOS).
+# Install on RenkuOS:
+#   cp packaging/rsl-auto-update /boot/home/config/non-packaged/bin/rsl-auto-update
+#   chmod +x /boot/home/config/non-packaged/bin/rsl-auto-update
+#   cp packaging/rsl-auto-update.launch /boot/home/config/settings/launch/rsl-auto-update
+
+set -euo pipefail
+
+RSL_REPO="${RSL_REPO:-ltouati/renku-subsystem-for-linux}"
+VENUS_REPO="${VENUS_REPO:-ltouati/renku-venus}"
+STATE_DIR="${RSL_UPDATE_STATE_DIR:-/boot/home/config/settings/rsl}"
+PKG_DIR="${RSL_PKG_DIR:-/boot/system/packages}"
+LOG_FILE="${STATE_DIR}/auto-update.log"
+LOCK_DIR="${STATE_DIR}/auto-update.lock"
+
+CHECK_ONLY=0
+FORCE=0
+DO_RSL=1
+DO_VENUS=1
+VENUS_VENDORS_OVERRIDE=""
+DAEMON_INTERVAL=0
+QUIET=0
+
+usage() {
+    cat <<'EOF'
+Usage: rsl-auto-update [options]
+
+Checks GitHub Releases for ltouati/renku-subsystem-for-linux (rsl) and
+ltouati/renku-venus (renku_venus_guest*), verifies SHA-256 checksums, and
+installs updates atomically via `pkgman install -y`.
+
+Options:
+  --check                  Check for updates without downloading or installing
+  --force                  Install latest release even if tag matches recorded state
+  --rsl-only               Only update RSL (renku-subsystem-for-linux)
+  --venus-only             Only update Renku Venus guest packages
+  --venus-vendors "<list>" Override auto-detected Venus vendors (e.g. "intel" or "nvidia amd")
+  --daemon [seconds]       Run continuously every N seconds (default: 1800)
+  --quiet                  Suppress stdout logs (still writes to auto-update.log)
+  -h, --help               Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check) CHECK_ONLY=1 ;;
+        --force) FORCE=1 ;;
+        --rsl-only) DO_RSL=1; DO_VENUS=0 ;;
+        --venus-only) DO_RSL=0; DO_VENUS=1 ;;
+        --venus-vendors)
+            shift
+            VENUS_VENDORS_OVERRIDE="${1:?--venus-vendors requires an argument}"
+            ;;
+        --daemon)
+            if [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; then
+                shift
+                DAEMON_INTERVAL="$1"
+            else
+                DAEMON_INTERVAL=1800
+            fi
+            ;;
+        --quiet) QUIET=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+mkdir -p "$STATE_DIR"
+
+log() {
+    local ts msg
+    ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'now')"
+    msg="[$ts] $*"
+    if [ "$QUIET" -eq 0 ]; then
+        printf '%s\n' "$msg"
+    fi
+    printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+trim_log() {
+    if [ -f "$LOG_FILE" ]; then
+        local sz
+        sz="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+        if [ "$sz" -gt 262144 ]; then
+            tail -n 200 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv -f "${LOG_FILE}.tmp" "$LOG_FILE" || true
+        fi
+    fi
+}
+
+notify_user() {
+    local msg="$1"
+    if command -v notify >/dev/null 2>&1; then
+        notify --type information --group "RSL" --title "Renku Auto-Update" "$msg" >/dev/null 2>&1 || true
+    fi
+}
+
+LOCK_HELD=0
+CURRENT_TMP=""
+
+cleanup_all() {
+    if [ -n "$CURRENT_TMP" ]; then
+        rm -rf "$CURRENT_TMP" 2>/dev/null || true
+        CURRENT_TMP=""
+    fi
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        LOCK_HELD=0
+    fi
+}
+
+trap cleanup_all EXIT INT TERM
+
+acquire_lock() {
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+        LOCK_HELD=1
+        return 0
+    fi
+    # Clean stale lock if owner PID is gone.
+    if [ -f "${LOCK_DIR}/pid" ]; then
+        local old_pid
+        old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+        if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+            rm -rf "$LOCK_DIR"
+            if mkdir "$LOCK_DIR" 2>/dev/null; then
+                printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+                LOCK_HELD=1
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+release_lock() {
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        LOCK_HELD=0
+    fi
+}
+
+curl_https() {
+    local args=(
+        -fsSL
+        --proto '=https'
+        --tlsv1.2
+        --connect-timeout 15
+        --max-time 600
+        -H "User-Agent: renku-auto-update/1.0"
+    )
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    fi
+    curl "${args[@]}" "$@"
+}
+
+fetch_latest_tag() {
+    local repo="$1"
+    local final_url tag
+    # Follow GitHub's /releases/latest redirect (avoids unauthenticated API rate limits and JSON parsing).
+    final_url="$(curl_https -I -o /dev/null -w '%{url_effective}' \
+        "https://github.com/${repo}/releases/latest")" || return 1
+    tag="${final_url##*/}"
+    if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        log "ERROR: invalid release tag '${tag}' from ${repo} (url=${final_url})"
+        return 1
+    fi
+    printf '%s\n' "$tag"
+}
+
+verify_sha256_file() {
+    local sums_file="$1"
+    local hpkg_name="$2"
+    local work_dir="$3"
+    local line
+    line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+(\*|\./)?${hpkg_name}$" "$sums_file" | head -n 1 || true)"
+    if [ -z "$line" ]; then
+        log "ERROR: checksum entry for '${hpkg_name}' missing in $(basename "$sums_file")"
+        return 1
+    fi
+    local expected
+    expected="$(printf '%s\n' "$line" | awk '{print tolower($1)}')"
+    local actual
+    actual="$(sha256sum "${work_dir}/${hpkg_name}" | awk '{print tolower($1)}')"
+    if [ "$expected" != "$actual" ]; then
+        log "ERROR: SHA-256 mismatch for '${hpkg_name}' (expected=${expected}, actual=${actual})"
+        return 1
+    fi
+    return 0
+}
+
+installed_rsl_version() {
+    local f
+    for f in "${PKG_DIR}"/rsl-[0-9]*-x86_64.hpkg; do
+        [ -e "$f" ] || continue
+        basename "$f" | sed -n 's/^rsl-\([0-9][0-9.]*\)-.*$/\1/p'
+        return 0
+    done
+    return 0
+}
+
+detect_venus_packages() {
+    local pkgs=()
+    if [ -n "$VENUS_VENDORS_OVERRIDE" ]; then
+        local v
+        for v in $VENUS_VENDORS_OVERRIDE; do
+            case "$v" in
+                intel|amd|nvidia|virtio) pkgs+=("renku_venus_guest_${v}") ;;
+                meta) pkgs+=("renku_venus_guest") ;;
+                *) log "WARN: ignoring unknown Venus vendor '$v'" ;;
+            esac
+        done
+    else
+        local f base
+        for f in "${PKG_DIR}"/renku_venus_guest_*.hpkg; do
+            [ -e "$f" ] || continue
+            base="$(basename "$f" | sed -n 's/^\(renku_venus_guest_[a-z0-9]*\)-[0-9].*$/\1/p')"
+            [ -n "$base" ] && pkgs+=("$base")
+        done
+        for f in "${PKG_DIR}"/renku_venus_guest-[0-9]*.hpkg; do
+            [ -e "$f" ] || continue
+            pkgs+=("renku_venus_guest")
+            break
+        done
+    fi
+    if [ ${#pkgs[@]} -gt 0 ]; then
+        printf '%s\n' "${pkgs[@]}" | sort -u
+    fi
+}
+
+update_rsl() {
+    local state_file="${STATE_DIR}/auto-update-rsl.tag"
+    local recorded_tag=""
+    [ -f "$state_file" ] && recorded_tag="$(cat "$state_file" 2>/dev/null || true)"
+
+    local latest_tag
+    if ! latest_tag="$(fetch_latest_tag "$RSL_REPO")"; then
+        log "WARN: could not fetch latest RSL release from ${RSL_REPO}"
+        return 1
+    fi
+    local ver="${latest_tag#v}"
+    local installed_ver
+    installed_ver="$(installed_rsl_version)"
+
+    if [ "$FORCE" -eq 0 ] && { [ "$recorded_tag" = "$latest_tag" ] || [ "$installed_ver" = "$ver" ]; }; then
+        log "RSL is up to date (${latest_tag}, installed=${installed_ver:-none})."
+        return 0
+    fi
+
+    log "RSL update available: installed=${installed_ver:-none} recorded=${recorded_tag:-none} -> latest=${latest_tag}"
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        return 0
+    fi
+
+    local hpkg="rsl-${ver}-1-x86_64.hpkg"
+    local base_url="https://github.com/${RSL_REPO}/releases/download/${latest_tag}"
+    local tmp
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/rsl-update.XXXXXX")"
+    CURRENT_TMP="$tmp"
+
+    log "Downloading ${hpkg}..."
+    curl_https -o "${tmp}/${hpkg}" "${base_url}/${hpkg}"
+    curl_https -o "${tmp}/${hpkg}.sha256" "${base_url}/${hpkg}.sha256"
+    verify_sha256_file "${tmp}/${hpkg}.sha256" "$hpkg" "$tmp"
+
+    log "Installing ${hpkg} via pkgman..."
+    pkgman install -y "${tmp}/${hpkg}"
+    printf '%s\n' "$latest_tag" > "$state_file"
+    rm -rf "$tmp"
+    CURRENT_TMP=""
+
+    if command -v launch_roster >/dev/null 2>&1; then
+        launch_roster restart x-vnd.RSL-Daemon >/dev/null 2>&1 || true
+    fi
+    log "RSL updated to ${latest_tag}."
+    notify_user "Updated RSL to ${latest_tag}"
+    return 0
+}
+
+all_venus_pkgs_at_version() {
+    local ver="$1"
+    shift
+    local p f found
+    for p in "$@"; do
+        found=0
+        for f in "${PKG_DIR}/${p}-${ver}-"*.hpkg; do
+            if [ -e "$f" ]; then
+                found=1
+                break
+            fi
+        done
+        if [ "$found" -eq 0 ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+update_venus() {
+    local state_file="${STATE_DIR}/auto-update-venus.tag"
+    local recorded_tag=""
+    [ -f "$state_file" ] && recorded_tag="$(cat "$state_file" 2>/dev/null || true)"
+
+    local pkgs=()
+    local p
+    while IFS= read -r p; do
+        [ -n "$p" ] && pkgs+=("$p")
+    done < <(detect_venus_packages)
+
+    if [ ${#pkgs[@]} -eq 0 ]; then
+        log "No renku_venus_guest* packages installed; skipping Venus update (use --venus-vendors to override)."
+        return 0
+    fi
+
+    local latest_tag
+    if ! latest_tag="$(fetch_latest_tag "$VENUS_REPO")"; then
+        log "WARN: could not fetch latest Venus release from ${VENUS_REPO}"
+        return 1
+    fi
+    local ver="${latest_tag#v}"
+
+    if [ "$FORCE" -eq 0 ] && { [ "$recorded_tag" = "$latest_tag" ] || all_venus_pkgs_at_version "$ver" "${pkgs[@]}"; }; then
+        log "Renku Venus is up to date (${latest_tag}, packages: ${pkgs[*]})."
+        return 0
+    fi
+
+    log "Renku Venus update available: recorded=${recorded_tag:-none} -> latest=${latest_tag} (packages: ${pkgs[*]})"
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        return 0
+    fi
+
+    local base_url="https://github.com/${VENUS_REPO}/releases/download/${latest_tag}"
+    local tmp
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/venus-update.XXXXXX")"
+    CURRENT_TMP="$tmp"
+
+    curl_https -o "${tmp}/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt"
+
+    local downloaded=()
+    for p in "${pkgs[@]}"; do
+        local hpkg="${p}-${ver}-1-x86_64.hpkg"
+        log "Downloading ${hpkg}..."
+        curl_https -o "${tmp}/${hpkg}" "${base_url}/${hpkg}"
+        verify_sha256_file "${tmp}/SHA256SUMS.txt" "$hpkg" "$tmp"
+        downloaded+=("${tmp}/${hpkg}")
+    done
+
+    log "Installing ${#downloaded[@]} Venus package(s) via pkgman..."
+    pkgman install -y "${downloaded[@]}"
+    printf '%s\n' "$latest_tag" > "$state_file"
+    rm -rf "$tmp"
+    CURRENT_TMP=""
+    log "Renku Venus updated to ${latest_tag} (${pkgs[*]})."
+    notify_user "Updated Renku Venus to ${latest_tag}"
+    return 0
+}
+
+run_once() {
+    trim_log
+    if ! acquire_lock; then
+        log "Another rsl-auto-update instance is running; skipping."
+        return 0
+    fi
+
+    local rc=0
+    if [ "$DO_RSL" -eq 1 ]; then
+        update_rsl || rc=1
+    fi
+    if [ "$DO_VENUS" -eq 1 ]; then
+        update_venus || rc=1
+    fi
+    release_lock
+    return "$rc"
+}
+
+if [ "$DAEMON_INTERVAL" -gt 0 ]; then
+    log "Starting rsl-auto-update daemon (interval=${DAEMON_INTERVAL}s)"
+    # Give Wi-Fi / DHCP a brief moment after boot before first check.
+    sleep 15
+    while true; do
+        run_once || true
+        sleep "$DAEMON_INTERVAL"
+    done
+else
+    run_once
+fi

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# RenkuOS user-session launch_daemon service for automatic RSL & Venus updates.
+# Install to /boot/home/config/settings/launch/rsl-auto-update alongside
+# /boot/home/config/non-packaged/bin/rsl-auto-update.
+
+service x-vnd.RSL-AutoUpdate {
+	launch /boot/home/config/non-packaged/bin/rsl-auto-update --daemon 1800 --quiet
+	on initial_volumes_mounted
+	no_safemode
+}
