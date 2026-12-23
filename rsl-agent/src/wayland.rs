@@ -8346,8 +8346,19 @@ mod tests {
                     break window_id;
                 }
             };
-            // Wait for the bubble subsurface frame to be presented.
-            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            // Wait for the composited root + bubble subsurface frame to be presented
+            // (skipping any intermediate WindowTitle / WindowIcon / CursorShape messages).
+            loop {
+                match read_gui_guest_msg(&mut conn).unwrap() {
+                    GuiGuestMsg::WindowFrame { window_id, .. }
+                    | GuiGuestMsg::WindowFrameShm { window_id, .. }
+                        if window_id == wid =>
+                    {
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
 
             // Click inside the interactive bubble subsurface:
             // toplevel crop=(16, 10), bubble positioned at (216, 60) -> window coords (200, 50), size 100x50.
