@@ -97,14 +97,24 @@ fn detect_pkg_manager() -> Option<PkgManager> {
     }
 }
 
-fn any_exists(paths: &[&str]) -> bool {
-    paths.iter().any(|p| Path::new(p).exists())
+fn any_exists_in(root: &Path, paths: &[&str]) -> bool {
+    paths.iter().any(|p| root.join(p.trim_start_matches('/')).exists())
 }
 
-/// Compute the list of packages missing for the enabled `features` on `pm`.
-fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str> {
+/// Compute the list of base + feature packages missing on `pm` under `root`.
+fn missing_packages_in_root(
+    root: &Path,
+    features: GuestFeatures,
+    pm: PkgManager,
+) -> Vec<&'static str> {
     let mut pkgs = Vec::new();
-    if features.gui && !any_exists(&["/usr/bin/Xwayland"]) {
+    // Base packages: `rsl-agent` always configures `/etc/sudoers.d/<user>`, so ensure
+    // `sudo` is installed on minimal base tarballs (e.g. ubuntu-base, alpine-minirootfs,
+    // debian-slim) regardless of optional desktop/docker features.
+    if !any_exists_in(root, &["/usr/bin/sudo", "/bin/sudo"]) {
+        pkgs.push("sudo");
+    }
+    if features.gui && !any_exists_in(root, &["/usr/bin/Xwayland"]) {
         match pm {
             PkgManager::Apt => pkgs.extend_from_slice(&["xwayland", "fonts-dejavu-core"]),
             PkgManager::Apk => pkgs.extend_from_slice(&["xwayland", "font-dejavu"]),
@@ -114,10 +124,13 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
         }
     }
     if features.audio
-        && !any_exists(&[
-            "/usr/lib/x86_64-linux-gnu/libasound.so.2",
-            "/usr/lib/libasound.so.2",
-        ])
+        && !any_exists_in(
+            root,
+            &[
+                "/usr/lib/x86_64-linux-gnu/libasound.so.2",
+                "/usr/lib/libasound.so.2",
+            ],
+        )
     {
         match pm {
             PkgManager::Apt => {
@@ -135,10 +148,13 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
         }
     }
     if features.gpu_3d
-        && !any_exists(&[
-            "/usr/lib/x86_64-linux-gnu/libEGL.so.1",
-            "/usr/lib/libEGL.so.1",
-        ])
+        && !any_exists_in(
+            root,
+            &[
+                "/usr/lib/x86_64-linux-gnu/libEGL.so.1",
+                "/usr/lib/libEGL.so.1",
+            ],
+        )
     {
         match pm {
             PkgManager::Apt => {
@@ -153,30 +169,36 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
         }
     }
     if features.gpu_3d
-        && !any_exists(&[
-            "/usr/lib/x86_64-linux-gnu/libva-drm.so.2",
-            "/usr/lib64/libva-drm.so.2",
-            "/usr/lib/libva-drm.so.2",
-        ])
+        && !any_exists_in(
+            root,
+            &[
+                "/usr/lib/x86_64-linux-gnu/libva-drm.so.2",
+                "/usr/lib64/libva-drm.so.2",
+                "/usr/lib/libva-drm.so.2",
+            ],
+        )
     {
         match pm {
             PkgManager::Apt => pkgs.extend_from_slice(&["libva2", "libva-drm2"]),
             PkgManager::Apk | PkgManager::Dnf => pkgs.push("libva"),
         }
     }
-    if features.docker && !any_exists(&["/usr/bin/dockerd", "/usr/sbin/dockerd"]) {
+    if features.docker && !any_exists_in(root, &["/usr/bin/dockerd", "/usr/sbin/dockerd"]) {
         match pm {
             PkgManager::Apt => pkgs.push("docker.io"),
             PkgManager::Apk | PkgManager::Dnf => pkgs.push("docker"),
         }
     }
     if features.screen
-        && (!Path::new("/usr/bin/pipewire").exists()
-            || !any_exists(&[
-                "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstpipewire.so",
-                "/usr/lib64/gstreamer-1.0/libgstpipewire.so",
-                "/usr/lib/gstreamer-1.0/libgstpipewire.so",
-            ]))
+        && (!any_exists_in(root, &["/usr/bin/pipewire"])
+            || !any_exists_in(
+                root,
+                &[
+                    "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstpipewire.so",
+                    "/usr/lib64/gstreamer-1.0/libgstpipewire.so",
+                    "/usr/lib/gstreamer-1.0/libgstpipewire.so",
+                ],
+            ))
     {
         match pm {
             PkgManager::Apt => pkgs.extend_from_slice(&[
@@ -208,6 +230,11 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
         }
     }
     pkgs
+}
+
+/// Compute the list of base + feature packages missing on `pm`.
+fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str> {
+    missing_packages_in_root(Path::new("/"), features, pm)
 }
 
 const HOST_PROVISION_LOG: &str = "/mnt/boot/home/config/settings/rsl/provision.log";
@@ -264,7 +291,7 @@ fn start_docker_daemon_now() {
     static DOCKER_START_LOCK: Mutex<()> = Mutex::new(());
     let _guard = DOCKER_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    if !any_exists(&["/usr/bin/dockerd", "/usr/sbin/dockerd"]) {
+    if !any_exists_in(Path::new("/"), &["/usr/bin/dockerd", "/usr/sbin/dockerd"]) {
         return;
     }
     if UnixStream::connect("/var/run/docker.sock").is_ok() {
@@ -479,6 +506,25 @@ mod tests {
             assert!(!f.exists(), "stale runtime file must be removed: {}", f.display());
         }
         assert!(keep.exists(), "containerd.toml must be preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_missing_packages_always_includes_sudo_when_absent() {
+        let dir = std::env::temp_dir().join(format!("rsl-sudo-pkg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+
+        let none = GuestFeatures::from_cmdline("rsl.features=none");
+        for pm in [PkgManager::Apt, PkgManager::Apk, PkgManager::Dnf] {
+            assert_eq!(missing_packages_in_root(&dir, none, pm), vec!["sudo"]);
+        }
+
+        std::fs::write(dir.join("usr/bin/sudo"), b"").unwrap();
+        for pm in [PkgManager::Apt, PkgManager::Apk, PkgManager::Dnf] {
+            assert!(missing_packages_in_root(&dir, none, pm).is_empty());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

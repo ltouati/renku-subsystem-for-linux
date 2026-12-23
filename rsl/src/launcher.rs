@@ -761,6 +761,7 @@ impl VmLauncher for VmmCliLauncher {
         if let Some(u) = cfg.guest_user.as_ref() {
             cmdline.push_str(&format!(" rsl.user={}:{}:{}", u.name, u.uid, u.gid));
         }
+        cmdline.push_str(&format!(" rsl.hostname={}", detect_host_hostname()));
         if cfg.vsock_socket.is_some() {
             cmdline.push_str(" rsl.vsock_only=1");
         }
@@ -937,6 +938,46 @@ impl VmmCliLauncher {
     }
 }
 
+/// Sanitize a host machine name into a valid RFC 1123 DNS label with `-rsl` suffix.
+#[must_use]
+pub fn format_guest_hostname(host: &str) -> String {
+    let label = host.trim().split('.').next().unwrap_or("");
+    let mut sanitized = String::with_capacity(label.len().min(59) + 4);
+    let mut prev_dash = false;
+    for ch in label.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() {
+            prev_dash = false;
+            ch.to_ascii_lowercase()
+        } else if !prev_dash && !sanitized.is_empty() {
+            prev_dash = true;
+            '-'
+        } else {
+            continue;
+        };
+        if sanitized.len() >= 59 {
+            break;
+        }
+        sanitized.push(mapped);
+    }
+    let base = sanitized.trim_matches('-');
+    if base.is_empty() {
+        "renku-rsl".to_string()
+    } else {
+        format!("{base}-rsl")
+    }
+}
+
+fn detect_host_hostname() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return "renku-rsl".to_string();
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let raw = String::from_utf8_lossy(&buf[..len]);
+    format_guest_hostname(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1085,5 +1126,18 @@ mod tests {
             srv.stop();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_guest_hostname() {
+        assert_eq!(format_guest_hostname("shredder"), "shredder-rsl");
+        assert_eq!(format_guest_hostname("My-Renku.local"), "my-renku-rsl");
+        assert_eq!(format_guest_hostname("  foo__bar!! "), "foo-bar-rsl");
+        assert_eq!(format_guest_hostname(""), "renku-rsl");
+        assert_eq!(format_guest_hostname("---"), "renku-rsl");
+        let long = "a".repeat(80);
+        let formatted = format_guest_hostname(&long);
+        assert_eq!(formatted.len(), 63);
+        assert!(formatted.ends_with("-rsl"));
     }
 }

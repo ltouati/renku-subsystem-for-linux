@@ -154,6 +154,10 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
     let _ = fs::create_dir_all(DEFAULT_HOST_MOUNT);
 
     run_best_effort("mount", &["-t", "proc", "proc", "/proc"]);
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let guest_hostname = rsl_agent::user::parse_cmdline_hostname(&cmdline)
+        .unwrap_or_else(|| "renku-rsl".to_string());
+    rsl_agent::user::apply_guest_hostname(&guest_hostname);
     run_best_effort("mount", &["-t", "sysfs", "sysfs", "/sys"]);
     let _ = fs::create_dir_all("/sys/fs/cgroup");
     run_best_effort("mount", &["-t", "cgroup2", "cgroup2", "/sys/fs/cgroup"]);

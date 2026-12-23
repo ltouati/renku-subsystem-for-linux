@@ -42,6 +42,89 @@ pub fn is_valid_guest_username(name: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+/// Validate a Linux/RFC 1123 hostname label (1..=63 ASCII `[a-zA-Z0-9-]`, no leading/trailing `-`).
+fn is_valid_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Parse `rsl.hostname=<name>` from a Linux `/proc/cmdline` string.
+#[must_use]
+pub fn parse_cmdline_hostname(cmdline: &str) -> Option<String> {
+    for tok in cmdline.split_whitespace() {
+        let Some(val) = tok.strip_prefix("rsl.hostname=") else {
+            continue;
+        };
+        if is_valid_hostname(val) {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+/// Write `<root>/etc/hostname` and ensure `<root>/etc/hosts` maps `127.0.1.1` to `hostname`
+/// so local tools like `sudo` resolve the guest hostname without DNS warnings.
+pub fn configure_guest_hostname_in_root(root: &Path, hostname: &str) {
+    if !is_valid_hostname(hostname) {
+        return;
+    }
+    let etc_dir = root.join("etc");
+    let _ = fs::create_dir_all(&etc_dir);
+    let _ = fs::write(etc_dir.join("hostname"), format!("{hostname}\n"));
+
+    let hosts_path = etc_dir.join("hosts");
+    let existing = fs::read_to_string(&hosts_path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_localhost = false;
+    let mut replaced_127_0_1_1 = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        let mut fields = trimmed.split_whitespace();
+        match fields.next() {
+            Some("127.0.0.1") => {
+                if fields.any(|f| f == "localhost") {
+                    has_localhost = true;
+                }
+                lines.push(line.to_string());
+            }
+            Some("127.0.1.1") => {
+                if !replaced_127_0_1_1 {
+                    lines.push(format!("127.0.1.1\t{hostname}"));
+                    replaced_127_0_1_1 = true;
+                }
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
+    if !has_localhost {
+        lines.insert(0, "127.0.0.1\tlocalhost".to_string());
+    }
+    if !replaced_127_0_1_1 {
+        let insert_at = usize::from(!lines.is_empty());
+        lines.insert(insert_at, format!("127.0.1.1\t{hostname}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    let _ = fs::write(&hosts_path, out);
+}
+
+/// Set the kernel hostname (via `sethostname(2)` on Linux) and persist `/etc/hostname` + `/etc/hosts`.
+pub fn apply_guest_hostname(hostname: &str) {
+    if !is_valid_hostname(hostname) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::sethostname(hostname.as_ptr().cast(), hostname.len());
+    }
+    configure_guest_hostname_in_root(Path::new("/"), hostname);
+}
+
 /// Parse `rsl.user=<name>:<uid>:<gid>` from a Linux `/proc/cmdline` string.
 #[must_use]
 pub fn parse_cmdline_user(cmdline: &str) -> Option<GuestUser> {
@@ -423,6 +506,44 @@ mod tests {
         assert!(parse_cmdline_user("console=ttyS0 rsl.user=user:0:1000").is_none());
         assert!(parse_cmdline_user("console=ttyS0 rsl.user=../evil:1000:1000").is_none());
         assert!(parse_cmdline_user("console=ttyS0 rsl.user=BadUpper:1000:1000").is_none());
+    }
+
+    #[test]
+    fn test_parse_cmdline_hostname_and_configure_hosts() {
+        assert_eq!(
+            parse_cmdline_hostname("console=ttyS0 rsl.hostname=shredder-rsl panic=1").as_deref(),
+            Some("shredder-rsl")
+        );
+        assert!(parse_cmdline_hostname("console=ttyS0 rsl.hostname=-bad").is_none());
+        assert!(parse_cmdline_hostname("console=ttyS0 rsl.hostname=../evil").is_none());
+        assert!(parse_cmdline_hostname("console=ttyS0 panic=1").is_none());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rsl-agent-hostname-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::write(
+            dir.join("etc/hosts"),
+            "127.0.0.1\tlocalhost\n127.0.1.1\told-host\n# BEGIN RSL CONTAINERS\n172.17.0.2\tweb.rsl.local\n# END RSL CONTAINERS\n",
+        )
+        .unwrap();
+
+        configure_guest_hostname_in_root(&dir, "shredder-rsl");
+        assert_eq!(
+            fs::read_to_string(dir.join("etc/hostname")).unwrap(),
+            "shredder-rsl\n"
+        );
+        let hosts = fs::read_to_string(dir.join("etc/hosts")).unwrap();
+        assert!(hosts.contains("127.0.0.1\tlocalhost\n"));
+        assert!(hosts.contains("127.0.1.1\tshredder-rsl\n"));
+        assert!(!hosts.contains("old-host"));
+        assert!(hosts.contains("172.17.0.2\tweb.rsl.local"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
