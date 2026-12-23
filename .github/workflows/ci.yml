@@ -306,6 +306,7 @@ jobs:
       - name: Run QEMU E2E suites
         env:
           E2E_SUITES: ${{ github.event.inputs.suites || '' }}
+          RENKU_TEST_BRANCH: ${{ vars.RENKU_TEST_BRANCH || 'renku-reverse-venus' }}
         run: |
           set -euo pipefail
           set -f
