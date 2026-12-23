@@ -295,42 +295,54 @@ def main() -> int:
     probe_bin = ensure_wl_polish_probe()
     require_artifacts(
         [
-            (BASE_IMAGE, "Haiku base image"),
-            (BFS_SHELL, "bfs_shell"),
-            (LINUX_KERNEL, "Linux kernel"),
-            (VMM_CLI, "vmm-cli"),
-            (RSLD_BIN, "rsld"),
-            (RSL_BIN, "rsl"),
-            (RSL_GUI, "rsl-gui"),
-            (RSL_AGENT, "rsl-agent"),
-            (probe_bin, "wl_polish_probe"),
+            BASE_IMAGE,
+            HAIKU_HPKG,
+            BFS_SHELL,
+            LINUX_KERNEL,
+            VMM_CLI,
+            RSLD_BIN,
+            RSL_BIN,
+            RSL_GUI,
+            RSL_AGENT,
+            probe_bin,
         ]
     )
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="rsl-desktop-polish-qemu-"))
     try:
-        haiku_img = tmp_dir / "haiku.img"
-        data_img = tmp_dir / "data.img"
-        prepare_haiku_image(haiku_img, USER_BOOTSCRIPT, extra_hpkgs=[HAIKU_HPKG])
-        prepare_data_disk(
-            data_img,
-            size_mb=200,
-            include_small_ext4=True,
-            extra_files=[
-                (VMM_CLI, "vmm-cli", True),
-                (RSLD_BIN, "rsld", True),
-                (RSL_BIN, "rsl", True),
-                (RSL_GUI, "rsl-gui", True),
-                (RSL_AGENT, "rsl-agent", True),
-                (LINUX_KERNEL, "vmlinux-6.6.14", False),
-                (probe_bin, "wl_polish_probe", True),
-            ],
+        from test_rsl_features_qemu import build_mini_ext4
+
+        small_ext4 = build_mini_ext4(tmp_dir)
+        haiku_img = prepare_haiku_image(tmp_dir, USER_BOOTSCRIPT)
+        data_img = prepare_data_disk(
+            tmp_dir,
+            size_mb=256,
+            files={
+                "vmm-cli": VMM_CLI,
+                "rsld": RSLD_BIN,
+                "rsl": RSL_BIN,
+                "rsl-gui": RSL_GUI,
+                "vmlinux-6.6.14": LINUX_KERNEL,
+                "small64m.ext4": small_ext4,
+                "wl_polish_probe": probe_bin,
+            },
+            executables=("vmm-cli", "rsld", "rsl", "rsl-gui", "wl_polish_probe"),
         )
 
         print("Booting Haiku in QEMU (KVM + nested AMD SVM) for Desktop Polish E2E...")
-        boot_haiku_qemu(haiku_img, data_img, timeout_sec=180, memory_mb=2048, cpus=4)
+        rc, elapsed, timed_out = boot_haiku_qemu(
+            haiku_img,
+            data_img,
+            cpus=4,
+            memory="4G",
+            timeout=120,
+        )
+        if timed_out:
+            print(f"QEMU TIMED OUT after {elapsed:.1f}s!")
+        else:
+            print(f"QEMU finished in {elapsed:.1f}s (rc={rc})")
 
-        log_text = extract_bfs_file(data_img, "test.log")
+        log_text = extract_bfs_file(data_img, "/myfs/test.log", tmp_dir / "test.log")
         print("\n=== HAIKU DESKTOP POLISH E2E LOG ===")
         print(log_text)
 
@@ -347,6 +359,10 @@ def main() -> int:
         ]
         missing = [m for m in required if m not in log_text]
         if missing:
+            vmm_log = extract_bfs_file(data_img, "/myfs/vmm.log", tmp_dir / "vmm.log")
+            if vmm_log:
+                print("\n=== VMM LOG TAIL ===")
+                print(vmm_log[-2000:])
             print(f"\nFAIL: missing markers: {missing}", file=sys.stderr)
             return 1
         print("\nALL DESKTOP POLISH + DOCTOR QEMU E2E TESTS PASSED!")
