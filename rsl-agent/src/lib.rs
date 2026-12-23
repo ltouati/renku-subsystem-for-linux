@@ -9,6 +9,7 @@ pub mod ports;
 pub mod pty;
 #[cfg(target_os = "linux")]
 pub mod screencast;
+pub mod tls_proxy;
 pub mod user;
 #[cfg(target_os = "linux")]
 pub mod video;
@@ -643,6 +644,7 @@ fn handle_connection_with_options(
             .name("rsl-port-watch".to_string())
             .spawn(move || {
                 let mut watcher = ports::PortWatcher::new();
+                let mut guest_tls_router = tls_proxy::GuestTlsRouter::new();
                 let mut last_routes: Option<Vec<rsl_proto::RouteEntry>> = None;
                 let mut prev_cpu: Option<(u64, u64)> = sample_proc_cpu_ticks();
                 let mut tick: u64 = 0;
@@ -694,7 +696,8 @@ fn handle_connection_with_options(
                         );
                         if last_routes.as_ref() != Some(&routes) {
                             tunnel_targets.update_from_routes(&routes);
-                            docker::sync_guest_hosts(Path::new("/etc/hosts"), &routes);
+                            let host_entries = guest_tls_router.sync_routes(&routes);
+                            docker::sync_guest_hosts_entries(Path::new("/etc/hosts"), &host_entries);
                             if send_frame(
                                 &w,
                                 &Frame::RoutesUpdate {

@@ -123,6 +123,12 @@ fn missing_packages_in_root(
             }
         }
     }
+    if features.gui && !any_exists_in(root, &["/usr/bin/certutil", "/bin/certutil"]) {
+        match pm {
+            PkgManager::Apt => pkgs.push("libnss3-tools"),
+            PkgManager::Apk | PkgManager::Dnf => pkgs.push("nss-tools"),
+        }
+    }
     if features.audio
         && !any_exists_in(
             root,
@@ -337,7 +343,10 @@ fn start_docker_daemon_now() {
 
 /// Spawn a non-blocking background thread that installs any missing guest packages required
 /// by the enabled `features` (no-op in <1ms when already installed) and starts Docker when enabled.
-pub fn spawn_feature_provisioner(features: GuestFeatures) {
+pub fn spawn_feature_provisioner(
+    features: GuestFeatures,
+    user_nss: Option<(std::path::PathBuf, u32, u32)>,
+) {
     let _ = std::fs::write(
         HOST_PROVISION_LOG,
         format!(
@@ -413,6 +422,9 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
             if ok {
                 eprintln!("rsl-agent: feature packages installed successfully");
                 append_provision_log("Feature packages installed successfully.");
+                if let Some((home, uid, gid)) = user_nss.as_ref() {
+                    crate::tls_proxy::install_guest_ca_in_nssdb(home, *uid, *gid);
+                }
                 if features.docker {
                     start_docker_daemon_now();
                 }

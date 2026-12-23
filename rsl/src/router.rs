@@ -517,7 +517,15 @@ impl RouteManager {
         let loopback: Box<dyn LoopbackAliasBackend> = Box::new(NoopLoopbackBackend);
 
         let tls_config = crate::tls::ensure_local_tls_certs(&crate::distro::default_config_dir())
-            .and_then(|p| crate::tls::build_server_config(&p))
+            .and_then(|p| {
+                #[cfg(target_os = "haiku")]
+                if let Err(e) = crate::tls::install_ca_in_renku_trust_store(&p.ca_cert) {
+                    eprintln!(
+                        "rsl-router: warning: failed installing RSL CA into RenkuOS trust store: {e}"
+                    );
+                }
+                crate::tls::build_server_config(&p)
+            })
             .ok();
 
         Self::new(

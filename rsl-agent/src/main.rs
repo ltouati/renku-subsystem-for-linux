@@ -222,6 +222,7 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
 
     maybe_self_update_from_host();
     maybe_sync_vaapi_driver_from_host();
+    rsl_agent::tls_proxy::install_guest_ca_from_host();
 
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     if let Some(spec) = user::parse_cmdline_user(&cmdline) {
@@ -235,6 +236,11 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
                         resolved.gid,
                     );
                 }
+                rsl_agent::tls_proxy::install_guest_ca_in_nssdb(
+                    &resolved.home,
+                    resolved.uid,
+                    resolved.gid,
+                );
                 eprintln!(
                     "rsl-agent: default user '{}' (uid={}, gid={}, home={})",
                     resolved.name,
@@ -426,7 +432,10 @@ fn main() -> std::io::Result<()> {
     let enable_gui = enable_gui && guest_features.gui;
     #[cfg(target_os = "linux")]
     if init_mode {
-        rsl_agent::features::spawn_feature_provisioner(guest_features);
+        let user_nss = default_user
+            .as_ref()
+            .map(|u| (u.home.clone(), u.uid, u.gid));
+        rsl_agent::features::spawn_feature_provisioner(guest_features, user_nss);
     }
 
     #[cfg(target_os = "linux")]

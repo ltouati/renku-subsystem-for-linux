@@ -569,6 +569,16 @@ pub fn scan_all_routes(docker_sock: &Path, exclude_vm_ports: &[u16]) -> Vec<Rout
     scan_all_routes_from_sockets(&[docker_sock.to_path_buf()], exclude_vm_ports)
 }
 
+/// Sync the fenced `# BEGIN RSL CONTAINERS` section in Linux `/etc/hosts` from precomputed
+/// `(ip, fqdns)` entries (either in-guest Auto-HTTPS loopback `127.17.0.x` or direct bridge IPs).
+pub fn sync_guest_hosts_entries(hosts_path: &Path, entries: &[([u8; 4], Vec<String>)]) {
+    let existing = fs::read_to_string(hosts_path).unwrap_or_default();
+    let updated = update_managed_hosts(&existing, entries);
+    if updated != existing {
+        let _ = fs::write(hosts_path, updated);
+    }
+}
+
 /// Sync the fenced `# BEGIN RSL CONTAINERS` section in Linux `/etc/hosts` so container
 /// `*.rsl.local` hostnames resolve to their Docker bridge IPs inside the VM as well.
 pub fn sync_guest_hosts(hosts_path: &Path, routes: &[RouteEntry]) {
@@ -587,11 +597,7 @@ pub fn sync_guest_hosts(hosts_path: &Path, routes: &[RouteEntry]) {
             entries.push((r.target_ip, fqdns));
         }
     }
-    let existing = fs::read_to_string(hosts_path).unwrap_or_default();
-    let updated = update_managed_hosts(&existing, &entries);
-    if updated != existing {
-        let _ = fs::write(hosts_path, updated);
-    }
+    sync_guest_hosts_entries(hosts_path, &entries);
 }
 
 // ---------------------------------------------------------------------------
