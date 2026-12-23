@@ -71,12 +71,18 @@ build_kernel() {
     # Keep VirtIO and MMIO
     ./scripts/config --enable CONFIG_VIRTIO
     ./scripts/config --enable CONFIG_VIRTIO_MENU
-    ./scripts/config --enable CONFIG_VIRTIO_MENU
     ./scripts/config --enable CONFIG_VIRTIO_MMIO
     ./scripts/config --enable CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES
     ./scripts/config --enable CONFIG_VIRTIO_BLK
     ./scripts/config --enable CONFIG_VIRTIO_NET
     ./scripts/config --enable CONFIG_VIRTIO_CONSOLE
+
+    # VirtIO-9P host sharing & ISO-9660 (cloud-init NoCloud CIDATA)
+    ./scripts/config --enable CONFIG_NET_9P
+    ./scripts/config --enable CONFIG_NET_9P_VIRTIO
+    ./scripts/config --enable CONFIG_9P_FS
+    ./scripts/config --enable CONFIG_ISO9660_FS
+    ./scripts/config --enable CONFIG_JOLIET
     
     # Enable Serial Console (for booting)
     ./scripts/config --enable CONFIG_SERIAL_8250
@@ -170,8 +176,9 @@ create_rootfs() {
     # Update and upgrade to fix library version mismatches
     sudo chroot "${MOUNT_DIR}" apt-get update
     sudo chroot "${MOUNT_DIR}" apt-get upgrade -y
-    # Install init system and dependencies (fix libgpg-error/libgcrypt issues)
-    sudo chroot "${MOUNT_DIR}" apt-get install -y systemd init udev kmod iproute2 libgpg-error0
+    # Install init system, networking, sudo, and cloud-init (NoCloud CIDATA)
+    sudo chroot "${MOUNT_DIR}" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        systemd init udev kmod iproute2 iputils-ping netplan.io ca-certificates libgpg-error0 cloud-init sudo
     sudo chroot "${MOUNT_DIR}" apt-get clean
     
     # Unmount chroot filesystems
@@ -199,6 +206,17 @@ EOF
     echo "Setting root password to '${ROOT_PASSWORD}'"
     echo "root:${ROOT_PASSWORD}" | sudo chroot "${MOUNT_DIR}" chpasswd
     
+    # Cloud-init: restrict to NoCloud (CIDATA /dev/vdb or kernel cmdline) so
+    # boot never blocks probing remote cloud metadata servers.
+    sudo mkdir -p "${MOUNT_DIR}/etc/cloud/cloud.cfg.d"
+    cat <<EOF | sudo tee "${MOUNT_DIR}/etc/cloud/cloud.cfg.d/99-nocloud.cfg"
+datasource_list: [ NoCloud, None ]
+EOF
+    sudo chroot "${MOUNT_DIR}" cloud-init clean --logs 2>/dev/null || true
+
+    # Enable systemd-networkd for Netplan/cloud-init DHCP
+    sudo chroot "${MOUNT_DIR}" systemctl enable systemd-networkd.service 2>/dev/null || true
+
     # Enable Serial Getty manually
     # Note: On Jammy/Noble, systemd generator usually works.
     # We force it just in case.
