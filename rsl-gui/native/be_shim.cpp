@@ -5,6 +5,7 @@
 // All protocol framing, XKB synthesis, IVSHMEM management, and daemon IPC live in Rust.
 
 #include <Application.h>
+#include <Cursor.h>
 #include <Bitmap.h>
 #include <Box.h>
 #include <Button.h>
@@ -2206,6 +2207,97 @@ public:
         SyncDeskbarTaskbar();
     }
 
+    void SetWindowCursorShape(uint32_t wid, uint32_t shape) {
+        BMessenger msgr;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto it = windows_.find(wid);
+            if (it == windows_.end()) return;
+            msgr = it->second;
+        }
+        BCursorID cid = B_CURSOR_ID_SYSTEM_DEFAULT;
+        switch (shape) {
+            case 3:
+            case 4:
+                cid = B_CURSOR_ID_PROGRESS;
+                break;
+            case 6:
+                cid = B_CURSOR_ID_NOT_ALLOWED;
+                break;
+            case 8:
+                cid = B_CURSOR_ID_CROSS_HAIR;
+                break;
+            case 9:
+                cid = B_CURSOR_ID_FOLLOW_LINK;
+                break;
+            case 10:
+                cid = B_CURSOR_ID_I_BEAM;
+                break;
+            case 11:
+                cid = B_CURSOR_ID_GRAB;
+                break;
+            case 12:
+                cid = B_CURSOR_ID_GRABBING;
+                break;
+            case 13:
+            case 14:
+            case 21:
+            case 24:
+                cid = B_CURSOR_ID_RESIZE_EAST_WEST;
+                break;
+            case 15:
+            case 16:
+            case 20:
+            case 25:
+                cid = B_CURSOR_ID_RESIZE_NORTH_SOUTH;
+                break;
+            case 17:
+            case 18:
+            case 22:
+                cid = B_CURSOR_ID_RESIZE_NORTH_EAST_SOUTH_WEST;
+                break;
+            case 19:
+                cid = B_CURSOR_ID_MOVE;
+                break;
+            case 23:
+            case 26:
+            case 27:
+                cid = B_CURSOR_ID_RESIZE_NORTH_WEST_SOUTH_EAST;
+                break;
+            default:
+                cid = B_CURSOR_ID_SYSTEM_DEFAULT;
+                break;
+        }
+        if (msgr.LockTarget()) {
+            BLooper* looper = nullptr;
+            auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
+            if (win != nullptr && win->ChildAt(0) != nullptr) {
+                BCursor cur(cid);
+                win->ChildAt(0)->SetViewCursor(&cur);
+            }
+            if (looper != nullptr) looper->Unlock();
+        }
+    }
+
+    void ActivateWindow(uint32_t wid) {
+        BMessenger msgr;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto it = windows_.find(wid);
+            if (it == windows_.end()) return;
+            msgr = it->second;
+        }
+        if (msgr.LockTarget()) {
+            BLooper* looper = nullptr;
+            auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
+            if (win != nullptr) {
+                if (win->IsMinimized()) win->Minimize(false);
+                win->Activate(true);
+            }
+            if (looper != nullptr) looper->Unlock();
+        }
+    }
+
     void SetWindowIcon(uint32_t wid, const uint8_t* png_bytes, size_t png_len) {
         {
             std::lock_guard<std::mutex> lock(win_mu_);
@@ -3413,6 +3505,24 @@ void be_win_set_icon(BeAppHandle* app, uint32_t wid, const uint8_t* png_bytes, s
     if (app != nullptr) {
         reinterpret_cast<ShimApp*>(app)->SetWindowIcon(wid, png_bytes, png_len);
     }
+}
+
+void be_win_set_cursor_shape(BeAppHandle* app, uint32_t wid, uint32_t shape) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->SetWindowCursorShape(wid, shape);
+    }
+}
+
+void be_win_activate(BeAppHandle* app, uint32_t wid) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->ActivateWindow(wid);
+    }
+}
+
+uint32_t be_read_theme_color_scheme() {
+    rgb_color bg = ui_color(B_PANEL_BACKGROUND_COLOR);
+    int luma = (bg.red * 299 + bg.green * 587 + bg.blue * 114) / 1000;
+    return (luma < 128) ? 1u : 2u;
 }
 
 uint8_t be_supports_3d_overlay() {

@@ -32,6 +32,15 @@ pub trait HostInteropExecutor: Send + Sync + 'static {
     ) -> Result<(i32, Vec<u8>, Vec<u8>), String>;
     fn clipboard_get(&self) -> Result<String, String>;
     fn clipboard_set(&self, text: &str) -> Result<(), String>;
+    fn notify(
+        &self,
+        _app_name: &str,
+        _summary: &str,
+        _body: &str,
+        _urgency: u8,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Real RenkuOS host executor invoking `/boot/system/bin/open`,
@@ -234,6 +243,37 @@ impl HostInteropExecutor for RenkuHostExecutor {
             Err(format!("'{clip_bin} -i' failed with {status}"))
         }
     }
+
+    fn notify(
+        &self,
+        app_name: &str,
+        summary: &str,
+        body: &str,
+        urgency: u8,
+    ) -> Result<(), String> {
+        let notify_type = match urgency {
+            2 => "error",
+            0 => "information",
+            _ => "important",
+        };
+        let mut cmd = Command::new("/boot/system/bin/notify");
+        cmd.args(["--type", notify_type, "--app", app_name, "--title", summary]);
+        if !body.is_empty() {
+            cmd.args(["--", body]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to launch /boot/system/bin/notify: {e}"))?;
+        let status = wait_with_timeout(&mut child, self.cmd_timeout, "/boot/system/bin/notify")?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("notify exited with {status}"))
+        }
+    }
 }
 
 /// Dispatch one `InteropRequest` through strict validation and `executor`.
@@ -296,6 +336,27 @@ pub fn handle_interop_request(
                 };
             }
             match executor.clipboard_set(&text) {
+                Ok(()) => InteropResponse::Ok {
+                    message: String::new(),
+                },
+                Err(e) => InteropResponse::Error { message: e },
+            }
+        }
+        InteropRequest::Notify {
+            app_name,
+            summary,
+            body,
+            urgency,
+        } => {
+            if summary.trim().is_empty()
+                || app_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || summary.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return InteropResponse::Error {
+                    message: "invalid or empty notification metadata".into(),
+                };
+            }
+            match executor.notify(&app_name, &summary, &body, urgency) {
                 Ok(()) => InteropResponse::Ok {
                     message: String::new(),
                 },
@@ -767,5 +828,70 @@ mod tests {
         echo_thread.join().unwrap();
         bridge.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_interop_notify_dispatch_and_empty_rejection() {
+        struct NotifySpy(Mutex<Vec<(String, String, String, u8)>>);
+        impl HostInteropExecutor for NotifySpy {
+            fn open_target(&self, _: &ValidatedOpenTarget) -> Result<(), String> {
+                Ok(())
+            }
+            fn run_host_command(
+                &self,
+                _: &str,
+                _: &[String],
+                _: Option<&str>,
+            ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+                Ok((0, Vec::new(), Vec::new()))
+            }
+            fn clipboard_get(&self) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn clipboard_set(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                app_name: &str,
+                summary: &str,
+                body: &str,
+                urgency: u8,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().push((
+                    app_name.into(),
+                    summary.into(),
+                    body.into(),
+                    urgency,
+                ));
+                Ok(())
+            }
+        }
+        let spy = NotifySpy(Mutex::new(Vec::new()));
+        let ok = handle_interop_request(
+            InteropRequest::Notify {
+                app_name: "VS Code".into(),
+                summary: "Build ready".into(),
+                body: "0 errors".into(),
+                urgency: 1,
+            },
+            &spy,
+        );
+        assert_eq!(ok, InteropResponse::Ok { message: String::new() });
+        assert_eq!(
+            spy.0.lock().unwrap().as_slice(),
+            &[("VS Code".into(), "Build ready".into(), "0 errors".into(), 1)]
+        );
+
+        let err = handle_interop_request(
+            InteropRequest::Notify {
+                app_name: "VS Code".into(),
+                summary: "   ".into(),
+                body: String::new(),
+                urgency: 1,
+            },
+            &spy,
+        );
+        assert!(matches!(err, InteropResponse::Error { .. }));
     }
 }

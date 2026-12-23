@@ -607,6 +607,12 @@ impl GuiSession {
         };
         self.sender.set(conn_id, writer);
         self.sync_host_keymap(true);
+        let theme_scheme = self.backend.read_theme_color_scheme();
+        if theme_scheme != rsl_proto::gui::THEME_NO_PREFERENCE {
+            self.sender.send(&GuiHostMsg::ThemeUpdate {
+                color_scheme: theme_scheme,
+            });
+        }
         // Do NOT push host clipboard unconditionally on connect; push lazily once a Linux window
         // actually gains focus (`on_configure(..., active: true)`) so a disconnected/reconnecting
         // guest cannot snoop native host clipboard contents without a focused Linux window.
@@ -817,6 +823,12 @@ impl GuiSession {
                         *last = text.clone();
                     }
                     self.backend.write_clipboard(&text);
+                }
+                GuiGuestMsg::CursorShape { window_id, shape } => {
+                    self.backend.set_cursor_shape(window_id, shape);
+                }
+                GuiGuestMsg::WindowActivate { window_id } => {
+                    self.backend.activate_window(window_id);
                 }
             }
         }
@@ -1073,6 +1085,9 @@ mod tests {
         destroyed: Mutex<Vec<u32>>,
         clipboard: Mutex<Option<String>>,
         keymap: Mutex<Option<CompiledRenkuKeyMap>>,
+        cursor_shapes: Mutex<Vec<(u32, u32)>>,
+        activated: Mutex<Vec<u32>>,
+        theme_scheme: u32,
     }
 
     impl GuiBackend for MockBackend {
@@ -1085,6 +1100,15 @@ mod tests {
         fn set_title(&self, _wid: u32, _title: &str) {}
         fn set_window_icon(&self, wid: u32, png_bytes: &[u8]) {
             self.icons.lock().unwrap().push((wid, png_bytes.to_vec()));
+        }
+        fn set_cursor_shape(&self, wid: u32, shape: u32) {
+            self.cursor_shapes.lock().unwrap().push((wid, shape));
+        }
+        fn activate_window(&self, wid: u32) {
+            self.activated.lock().unwrap().push(wid);
+        }
+        fn read_theme_color_scheme(&self) -> u32 {
+            self.theme_scheme
         }
         fn supports_3d_overlay(&self) -> bool {
             self.enable_3d_overlay
@@ -1570,6 +1594,73 @@ mod tests {
             mock.overlays.lock().unwrap().as_slice(),
             &[(9, 0xBEEF, 1920, 1080, 0)]
         );
+
+        drop(client);
+        session.stop();
+        let _ = std::fs::remove_file(&gui_sock);
+    }
+
+    #[test]
+    fn test_session_cursor_shape_activate_and_theme_update() {
+        let gui_sock = std::env::temp_dir().join(format!(
+            "rsl-gui-polish-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&gui_sock);
+
+        let mock = Arc::new(MockBackend {
+            theme_scheme: rsl_proto::gui::THEME_PREFER_DARK,
+            ..Default::default()
+        });
+        let session = GuiSession::new(
+            ListenEndpoint::Unix(gui_sock.clone()),
+            ShmAttachment::new(None),
+            Arc::clone(&mock) as Arc<dyn GuiBackend>,
+        );
+        session.on_ready(1280, 800);
+
+        let mut client = loop {
+            match UnixStream::connect(&gui_sock) {
+                Ok(s) => break s,
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::Hello {
+                version: GUI_PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        let _ = read_gui_host_msg(&mut client).unwrap(); // HelloAck
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::ThemeUpdate {
+                color_scheme: rsl_proto::gui::THEME_PREFER_DARK,
+            }
+        );
+        let _ = read_gui_host_msg(&mut client).unwrap(); // FrameAck(0)
+
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::CursorShape {
+                window_id: 4,
+                shape: rsl_proto::gui::CURSOR_SHAPE_TEXT,
+            },
+        )
+        .unwrap();
+        write_gui_guest_msg(&mut client, &GuiGuestMsg::WindowActivate { window_id: 4 }).unwrap();
+        write_gui_guest_msg(&mut client, &GuiGuestMsg::WindowDestroy { window_id: 4 }).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mock.activated.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            mock.cursor_shapes.lock().unwrap().as_slice(),
+            &[(4, rsl_proto::gui::CURSOR_SHAPE_TEXT)]
+        );
+        assert_eq!(mock.activated.lock().unwrap().as_slice(), &[4]);
 
         drop(client);
         session.stop();

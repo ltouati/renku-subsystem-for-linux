@@ -30,6 +30,8 @@ pub const TAG_GUI_CLIPBOARD_SET: u8 = 0x06;
 pub const TAG_GUI_WINDOW_FRAME_SHM: u8 = 0x07;
 pub const TAG_GUI_WINDOW_ICON: u8 = 0x08;
 pub const TAG_GUI_WINDOW_FRAME_DMABUF: u8 = 0x09;
+pub const TAG_GUI_CURSOR_SHAPE: u8 = 0x0A;
+pub const TAG_GUI_WINDOW_ACTIVATE: u8 = 0x0B;
 
 pub const TAG_GUI_HELLO_ACK: u8 = 0x81;
 pub const TAG_GUI_WINDOW_CONFIGURE: u8 = 0x82;
@@ -45,6 +47,25 @@ pub const TAG_GUI_KEYMAP: u8 = 0x8B;
 pub const TAG_GUI_FRAME_ACK: u8 = 0x8C;
 pub const TAG_GUI_FILE_DROP: u8 = 0x8D;
 pub const TAG_GUI_DMABUF_CAP: u8 = 0x8E;
+pub const TAG_GUI_THEME_UPDATE: u8 = 0x8F;
+
+/// Standard `wp_cursor_shape_device_v1::shape` values (Wayland cursor-shape-v1).
+pub const CURSOR_SHAPE_DEFAULT: u32 = 1;
+pub const CURSOR_SHAPE_WAIT: u32 = 3;
+pub const CURSOR_SHAPE_PROGRESS: u32 = 4;
+pub const CURSOR_SHAPE_NOT_ALLOWED: u32 = 6;
+pub const CURSOR_SHAPE_CROSSHAIR: u32 = 8;
+pub const CURSOR_SHAPE_POINTER: u32 = 9;
+pub const CURSOR_SHAPE_TEXT: u32 = 10;
+pub const CURSOR_SHAPE_GRAB: u32 = 11;
+pub const CURSOR_SHAPE_GRABBING: u32 = 12;
+pub const CURSOR_SHAPE_MOVE: u32 = 19;
+pub const MAX_CURSOR_SHAPE: u32 = 64;
+
+/// `org.freedesktop.appearance.color-scheme` values.
+pub const THEME_NO_PREFERENCE: u32 = 0;
+pub const THEME_PREFER_DARK: u32 = 1;
+pub const THEME_PREFER_LIGHT: u32 = 2;
 
 /// Linux input-event-codes button constants used in `PointerButton`.
 pub const BTN_LEFT: u32 = 0x110;
@@ -116,6 +137,15 @@ pub enum GuiGuestMsg {
         drm_format: u32,
         flags: u32,
         seq: u32,
+    },
+    /// Wayland `wp_cursor_shape_device_v1::set_shape` request for `window_id`.
+    CursorShape {
+        window_id: u32,
+        shape: u32,
+    },
+    /// Wayland `xdg_activation_v1::activate` request to raise/focus `window_id`.
+    WindowActivate {
+        window_id: u32,
     },
 }
 
@@ -190,6 +220,10 @@ pub enum GuiHostMsg {
     /// Host advertises zero-readback Venus DMA-BUF hardware underlay support.
     DmabufCap {
         enabled: bool,
+    },
+    /// Host publishes its UI color-scheme preference (`0`=none, `1`=dark, `2`=light).
+    ThemeUpdate {
+        color_scheme: u32,
     },
 }
 
@@ -507,6 +541,21 @@ pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
             push_u32(&mut out, *flags);
             push_u32(&mut out, *seq);
         }
+        GuiGuestMsg::CursorShape { window_id, shape } => {
+            if *shape > MAX_CURSOR_SHAPE {
+                return Err(invalid_data("cursor shape exceeds MAX_CURSOR_SHAPE"));
+            }
+            out.push(TAG_GUI_CURSOR_SHAPE);
+            push_u32(&mut out, *window_id);
+            push_u32(&mut out, *shape);
+        }
+        GuiGuestMsg::WindowActivate { window_id } => {
+            if *window_id == 0 {
+                return Err(invalid_data("WindowActivate window_id must be non-zero"));
+            }
+            out.push(TAG_GUI_WINDOW_ACTIVATE);
+            push_u32(&mut out, *window_id);
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -675,6 +724,21 @@ pub fn decode_guest_msg(payload: &[u8]) -> io::Result<GuiGuestMsg> {
                 seq,
             }
         }
+        TAG_GUI_CURSOR_SHAPE => {
+            let window_id = r.read_u32()?;
+            let shape = r.read_u32()?;
+            if shape > MAX_CURSOR_SHAPE {
+                return Err(invalid_data("cursor shape exceeds MAX_CURSOR_SHAPE"));
+            }
+            GuiGuestMsg::CursorShape { window_id, shape }
+        }
+        TAG_GUI_WINDOW_ACTIVATE => {
+            let window_id = r.read_u32()?;
+            if window_id == 0 {
+                return Err(invalid_data("WindowActivate window_id must be non-zero"));
+            }
+            GuiGuestMsg::WindowActivate { window_id }
+        }
         _ => return Err(invalid_data(format!("unknown gui guest tag {tag:#x}"))),
     };
     r.ensure_eof()?;
@@ -790,6 +854,13 @@ pub fn encode_host_msg(msg: &GuiHostMsg) -> io::Result<Vec<u8>> {
             out.push(TAG_GUI_DMABUF_CAP);
             out.push(u8::from(*enabled));
         }
+        GuiHostMsg::ThemeUpdate { color_scheme } => {
+            if *color_scheme > THEME_PREFER_LIGHT {
+                return Err(invalid_data("invalid theme color_scheme"));
+            }
+            out.push(TAG_GUI_THEME_UPDATE);
+            push_u32(&mut out, *color_scheme);
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -872,6 +943,13 @@ pub fn decode_host_msg(payload: &[u8]) -> io::Result<GuiHostMsg> {
         TAG_GUI_DMABUF_CAP => GuiHostMsg::DmabufCap {
             enabled: r.read_bool()?,
         },
+        TAG_GUI_THEME_UPDATE => {
+            let color_scheme = r.read_u32()?;
+            if color_scheme > THEME_PREFER_LIGHT {
+                return Err(invalid_data("invalid theme color_scheme"));
+            }
+            GuiHostMsg::ThemeUpdate { color_scheme }
+        }
         _ => return Err(invalid_data(format!("unknown gui host tag {tag:#x}"))),
     };
     r.ensure_eof()?;
@@ -1260,5 +1338,32 @@ mod tests {
             let enc = encode_host_msg(&cap).expect("encode DmabufCap");
             assert_eq!(decode_host_msg(&enc).expect("decode DmabufCap"), cap);
         }
+
+        // CursorShape roundtrip & validation
+        let cur = GuiGuestMsg::CursorShape {
+            window_id: 3,
+            shape: CURSOR_SHAPE_POINTER,
+        };
+        let enc = encode_guest_msg(&cur).expect("encode CursorShape");
+        assert_eq!(decode_guest_msg(&enc).expect("decode CursorShape"), cur);
+        assert!(encode_guest_msg(&GuiGuestMsg::CursorShape {
+            window_id: 3,
+            shape: MAX_CURSOR_SHAPE + 1,
+        })
+        .is_err());
+
+        // WindowActivate roundtrip & validation
+        let act = GuiGuestMsg::WindowActivate { window_id: 5 };
+        let enc = encode_guest_msg(&act).expect("encode WindowActivate");
+        assert_eq!(decode_guest_msg(&enc).expect("decode WindowActivate"), act);
+        assert!(encode_guest_msg(&GuiGuestMsg::WindowActivate { window_id: 0 }).is_err());
+
+        // ThemeUpdate roundtrip & validation
+        for scheme in [THEME_NO_PREFERENCE, THEME_PREFER_DARK, THEME_PREFER_LIGHT] {
+            let th = GuiHostMsg::ThemeUpdate { color_scheme: scheme };
+            let enc = encode_host_msg(&th).expect("encode ThemeUpdate");
+            assert_eq!(decode_host_msg(&enc).expect("decode ThemeUpdate"), th);
+        }
+        assert!(encode_host_msg(&GuiHostMsg::ThemeUpdate { color_scheme: 3 }).is_err());
     }
 }

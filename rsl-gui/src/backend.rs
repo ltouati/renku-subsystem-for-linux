@@ -39,6 +39,11 @@ pub trait GuiBackend: Send + Sync {
     fn create_window(&self, wid: u32, width: u32, height: u32, title: &str);
     fn set_title(&self, wid: u32, title: &str);
     fn set_window_icon(&self, _wid: u32, _png_bytes: &[u8]) {}
+    fn set_cursor_shape(&self, _wid: u32, _shape: u32) {}
+    fn activate_window(&self, _wid: u32) {}
+    fn read_theme_color_scheme(&self) -> u32 {
+        rsl_proto::gui::THEME_NO_PREFERENCE
+    }
     fn supports_3d_overlay(&self) -> bool {
         false
     }
@@ -292,6 +297,9 @@ pub mod renku {
             png_bytes: *const u8,
             png_len: usize,
         );
+        fn be_win_set_cursor_shape(app: *mut BeAppHandle, wid: u32, shape: u32);
+        fn be_win_activate(app: *mut BeAppHandle, wid: u32);
+        fn be_read_theme_color_scheme() -> u32;
         fn be_supports_3d_overlay() -> u8;
         fn be_win_set_3d_overlay(
             app: *mut BeAppHandle,
@@ -750,6 +758,22 @@ pub mod renku {
             self.with_app(|app| unsafe {
                 be_win_set_icon(app, wid, png_bytes.as_ptr(), png_bytes.len());
             });
+        }
+
+        fn set_cursor_shape(&self, wid: u32, shape: u32) {
+            self.with_app(|app| unsafe {
+                be_win_set_cursor_shape(app, wid, shape);
+            });
+        }
+
+        fn activate_window(&self, wid: u32) {
+            self.with_app(|app| unsafe {
+                be_win_activate(app, wid);
+            });
+        }
+
+        fn read_theme_color_scheme(&self) -> u32 {
+            unsafe { be_read_theme_color_scheme() }
         }
 
         fn supports_3d_overlay(&self) -> bool {

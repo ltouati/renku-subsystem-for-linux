@@ -18,6 +18,12 @@ pub const MAX_INTEROP_FRAME_LEN: usize = 2 * 1024 * 1024;
 pub const MAX_INTEROP_ARGS: usize = 128;
 pub const MAX_OPEN_TARGET_LEN: usize = 4096;
 pub const MAX_CLIP_LEN: usize = 1024 * 1024;
+pub const MAX_NOTIFY_APP_LEN: usize = 128;
+pub const MAX_NOTIFY_SUMMARY_LEN: usize = 256;
+pub const MAX_NOTIFY_BODY_LEN: usize = 2048;
+pub const NOTIFY_URGENCY_LOW: u8 = 0;
+pub const NOTIFY_URGENCY_NORMAL: u8 = 1;
+pub const NOTIFY_URGENCY_CRITICAL: u8 = 2;
 
 pub const AUDIO_MAGIC: [u8; 4] = *b"RSLA";
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -38,6 +44,7 @@ const REQ_OPEN: u8 = 0x01;
 const REQ_RUN: u8 = 0x02;
 const REQ_CLIP_GET: u8 = 0x03;
 const REQ_CLIP_SET: u8 = 0x04;
+const REQ_NOTIFY: u8 = 0x05;
 
 const RESP_OK: u8 = 0x81;
 const RESP_ERROR: u8 = 0x82;
@@ -58,6 +65,13 @@ pub enum InteropRequest {
     ClipGet,
     ClipSet {
         text: String,
+    },
+    /// Desktop notification (`org.freedesktop.Notifications` -> RenkuOS `BNotification`).
+    Notify {
+        app_name: String,
+        summary: String,
+        body: String,
+        urgency: u8,
     },
 }
 
@@ -227,6 +241,28 @@ pub fn write_interop_request<W: Write>(w: &mut W, req: &InteropRequest) -> io::R
             out.push(REQ_CLIP_SET);
             push_str(&mut out, text)?;
         }
+        InteropRequest::Notify {
+            app_name,
+            summary,
+            body,
+            urgency,
+        } => {
+            if *urgency > NOTIFY_URGENCY_CRITICAL
+                || app_name.len() > MAX_NOTIFY_APP_LEN
+                || summary.len() > MAX_NOTIFY_SUMMARY_LEN
+                || body.len() > MAX_NOTIFY_BODY_LEN
+                || app_name.contains('\0')
+                || summary.contains('\0')
+                || body.contains('\0')
+            {
+                return Err(invalid_data("invalid Notify payload or urgency"));
+            }
+            out.push(REQ_NOTIFY);
+            push_str(&mut out, app_name)?;
+            push_str(&mut out, summary)?;
+            push_str(&mut out, body)?;
+            out.push(*urgency);
+        }
     }
     write_framed(w, &out)
 }
@@ -275,6 +311,28 @@ pub fn read_interop_request<R: Read>(r: &mut R) -> io::Result<Option<InteropRequ
                 return Err(invalid_data("clipboard text exceeds MAX_CLIP_LEN"));
             }
             InteropRequest::ClipSet { text }
+        }
+        REQ_NOTIFY => {
+            let app_name = rd.read_str()?;
+            let summary = rd.read_str()?;
+            let body = rd.read_str()?;
+            let urgency = rd.read_u8()?;
+            if urgency > NOTIFY_URGENCY_CRITICAL
+                || app_name.len() > MAX_NOTIFY_APP_LEN
+                || summary.len() > MAX_NOTIFY_SUMMARY_LEN
+                || body.len() > MAX_NOTIFY_BODY_LEN
+                || app_name.contains('\0')
+                || summary.contains('\0')
+                || body.contains('\0')
+            {
+                return Err(invalid_data("invalid Notify payload or urgency"));
+            }
+            InteropRequest::Notify {
+                app_name,
+                summary,
+                body,
+                urgency,
+            }
         }
         other => return Err(invalid_data(format!("unknown InteropRequest tag 0x{other:02x}"))),
     };
@@ -718,5 +776,44 @@ mod tests {
         let mut bad_len = Vec::new();
         bad_len.extend_from_slice(&((MAX_VIDEO_FRAME_LEN as u32) + 1).to_le_bytes());
         assert!(read_video_frame(&mut Cursor::new(bad_len), &mut buf).is_err());
+    }
+
+    #[test]
+    fn test_notify_request_roundtrip_and_bounds() {
+        let mut wire = Vec::new();
+        let req = InteropRequest::Notify {
+            app_name: "Google Chrome".into(),
+            summary: "Build succeeded".into(),
+            body: "All 158 tests passed".into(),
+            urgency: NOTIFY_URGENCY_NORMAL,
+        };
+        write_interop_request(&mut wire, &req).expect("write Notify");
+        let decoded = read_interop_request(&mut Cursor::new(wire))
+            .expect("read Notify")
+            .expect("some");
+        assert_eq!(decoded, req);
+
+        // Reject invalid urgency and oversized summary
+        let mut bad = Vec::new();
+        assert!(write_interop_request(
+            &mut bad,
+            &InteropRequest::Notify {
+                app_name: "app".into(),
+                summary: "hi".into(),
+                body: String::new(),
+                urgency: 9,
+            }
+        )
+        .is_err());
+        assert!(write_interop_request(
+            &mut bad,
+            &InteropRequest::Notify {
+                app_name: "app".into(),
+                summary: "x".repeat(MAX_NOTIFY_SUMMARY_LEN + 1),
+                body: String::new(),
+                urgency: NOTIFY_URGENCY_LOW,
+            }
+        )
+        .is_err());
     }
 }

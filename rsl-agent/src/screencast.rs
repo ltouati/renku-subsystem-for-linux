@@ -50,6 +50,10 @@ PW_DUMP_BIN = "/usr/bin/pw-dump"
 PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
 PORTAL_OBJ_PATH = "/org/freedesktop/portal/desktop"
 SCREENCAST_IFACE = "org.freedesktop.portal.ScreenCast"
+SETTINGS_IFACE = "org.freedesktop.portal.Settings"
+NOTIFICATIONS_BUS_NAME = "org.freedesktop.Notifications"
+NOTIFICATIONS_OBJ_PATH = "/org/freedesktop/Notifications"
+NOTIFICATIONS_IFACE = "org.freedesktop.Notifications"
 REQUEST_IFACE = "org.freedesktop.portal.Request"
 SESSION_IFACE = "org.freedesktop.portal.Session"
 
@@ -417,12 +421,101 @@ class ScreenCastPortal(dbus.service.Object):
         s.close()
         return fd
 
+    @staticmethod
+    def _read_color_scheme():
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")
+        p = os.path.join(runtime_dir, "rsl-theme-scheme")
+        try:
+            v = int(open(p, "r").read().strip())
+            if v in (0, 1, 2):
+                return dbus.UInt32(v)
+        except Exception:
+            pass
+        return dbus.UInt32(2)
+
+    @dbus.service.method(SETTINGS_IFACE, in_signature="ss", out_signature="v")
+    def Read(self, namespace, key):
+        if str(namespace) == "org.freedesktop.appearance" and str(key) == "color-scheme":
+            return dbus.UInt32(self._read_color_scheme(), variant_level=1)
+        raise dbus.exceptions.DBusException("org.freedesktop.portal.Error.NotFound")
+
+    @dbus.service.method(SETTINGS_IFACE, in_signature="ss", out_signature="v")
+    def ReadOne(self, namespace, key):
+        if str(namespace) == "org.freedesktop.appearance" and str(key) == "color-scheme":
+            return self._read_color_scheme()
+        raise dbus.exceptions.DBusException("org.freedesktop.portal.Error.NotFound")
+
+    @dbus.service.method(SETTINGS_IFACE, in_signature="as", out_signature="a{sa{sv}}")
+    def ReadAll(self, namespaces):
+        want = [str(n) for n in namespaces]
+        if not want or "" in want or "org.freedesktop.appearance" in want or "org.freedesktop.*" in want:
+            return {
+                "org.freedesktop.appearance": {
+                    "color-scheme": self._read_color_scheme(),
+                }
+            }
+        return {}
+
+
+class NotificationService(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, NOTIFICATIONS_OBJ_PATH)
+        self._next_id = 1
+        self._last_notify_ts = 0.0
+
+    @dbus.service.method(NOTIFICATIONS_IFACE, in_signature="", out_signature="as")
+    def GetCapabilities(self):
+        return ["body"]
+
+    @dbus.service.method(NOTIFICATIONS_IFACE, in_signature="", out_signature="ssss")
+    def GetServerInformation(self):
+        return ("rsl-notifications", "RenkuOS", "0.1", "1.2")
+
+    @dbus.service.method(NOTIFICATIONS_IFACE, in_signature="susssasa{sv}i", out_signature="u")
+    def Notify(self, app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout):
+        nid = int(replaces_id) if int(replaces_id) > 0 else self._next_id
+        self._next_id += 1
+        now = time.monotonic()
+        if now - self._last_notify_ts < 0.25:
+            return dbus.UInt32(nid)
+        self._last_notify_ts = now
+        urgency = int(hints.get("urgency", 1)) if isinstance(hints, dict) else 1
+        urg_str = "low" if urgency == 0 else ("critical" if urgency >= 2 else "normal")
+        try:
+            subprocess.Popen(
+                [
+                    "/usr/local/bin/rsl-notify",
+                    "--app",
+                    str(app_name)[:120] or "RSL",
+                    "--urgency",
+                    urg_str,
+                    "--",
+                    str(summary)[:240],
+                    str(body)[:1024],
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+        return dbus.UInt32(nid)
+
+    @dbus.service.method(NOTIFICATIONS_IFACE, in_signature="u", out_signature="")
+    def CloseNotification(self, _id):
+        pass
+
 
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
     _name = dbus.service.BusName(PORTAL_BUS_NAME, bus)
     portal = ScreenCastPortal(bus)
+    try:
+        _notif_name = dbus.service.BusName(NOTIFICATIONS_BUS_NAME, bus)
+        _notif = NotificationService(bus)
+    except Exception:
+        pass
     loop = GLib.MainLoop()
     signal.signal(signal.SIGTERM, lambda *_: loop.quit())
     signal.signal(signal.SIGINT, lambda *_: loop.quit())

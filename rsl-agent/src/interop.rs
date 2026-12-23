@@ -84,7 +84,82 @@ pub fn maybe_dispatch_multicall(args: &[String]) -> Option<i32> {
         "wl-paste" => Some(cmd_wl_paste(rest)),
         "rsl-audio-play" => Some(cmd_audio_play(rest)),
         "rsl-video-codec" => Some(cmd_video_codec(rest)),
+        "rsl-notify" => Some(cmd_notify(rest)),
         _ => None,
+    }
+}
+
+fn parse_notify_args(args: &[String]) -> Option<(String, String, String, u8)> {
+    let mut app_name = String::from("RSL");
+    let mut urgency = rsl_proto::interop::NOTIFY_URGENCY_NORMAL;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut end_of_flags = false;
+    while i < args.len() {
+        if !end_of_flags {
+            match args[i].as_str() {
+                "--" => {
+                    end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                "--app" | "-a" => {
+                    if let Some(v) = args.get(i + 1) {
+                        app_name = v.clone();
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--urgency" | "-u" => {
+                    if let Some(v) = args.get(i + 1) {
+                        urgency = match v.to_ascii_lowercase().as_str() {
+                            "low" | "0" => rsl_proto::interop::NOTIFY_URGENCY_LOW,
+                            "critical" | "2" => rsl_proto::interop::NOTIFY_URGENCY_CRITICAL,
+                            _ => rsl_proto::interop::NOTIFY_URGENCY_NORMAL,
+                        };
+                        i += 2;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        positional.push(args[i].clone());
+        i += 1;
+    }
+    let summary = positional.first()?.clone();
+    let body = if positional.len() > 1 {
+        positional[1..].join(" ")
+    } else {
+        String::new()
+    };
+    Some((app_name, summary, body, urgency))
+}
+
+fn cmd_notify(args: &[String]) -> i32 {
+    let Some((app_name, summary, body, urgency)) = parse_notify_args(args) else {
+        eprintln!("usage: rsl-notify [--app <name>] [--urgency low|normal|critical] <summary> [body]");
+        return 2;
+    };
+    match send_interop(&InteropRequest::Notify {
+        app_name,
+        summary,
+        body,
+        urgency,
+    }) {
+        Ok(InteropResponse::Ok { .. }) => 0,
+        Ok(InteropResponse::Error { message }) => {
+            eprintln!("rsl-notify: {message}");
+            1
+        }
+        Ok(other) => {
+            eprintln!("rsl-notify: unexpected response {other:?}");
+            1
+        }
+        Err(e) => {
+            eprintln!("rsl-notify: {e}");
+            1
+        }
     }
 }
 
@@ -553,6 +628,7 @@ pub fn install_guest_interop_shims(agent_path: &Path, audio_enabled: bool) {
         "rsl-clip",
         "rsl-audio-play",
         "rsl-video-codec",
+        "rsl-notify",
     ];
     for name in always_links {
         let link = bin_dir.join(name);
@@ -892,6 +968,20 @@ mod tests {
         let mut bad_wav = wav.clone();
         bad_wav[24..28].copy_from_slice(&0u32.to_le_bytes());
         assert!(parse_wav_prefix(&bad_wav).is_none());
+    }
+
+    #[test]
+    fn test_parse_notify_args_flags_and_body() {
+        let args: Vec<String> = ["--app", "Chrome", "--urgency", "critical", "Done", "All", "good"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (app, sum, body, urg) = parse_notify_args(&args).unwrap();
+        assert_eq!(app, "Chrome");
+        assert_eq!(sum, "Done");
+        assert_eq!(body, "All good");
+        assert_eq!(urg, rsl_proto::interop::NOTIFY_URGENCY_CRITICAL);
+        assert!(parse_notify_args(&[]).is_none());
     }
 
     #[test]

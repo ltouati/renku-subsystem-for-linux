@@ -102,6 +102,9 @@ const GLOBAL_XDG_DECORATION_MGR: u32 = 8;
 const GLOBAL_LINUX_DMABUF: u32 = 9;
 const GLOBAL_FRACTIONAL_SCALE_MGR: u32 = 10;
 const GLOBAL_VIEWPORTER: u32 = 11;
+const GLOBAL_CURSOR_SHAPE_MGR: u32 = 12;
+const GLOBAL_XDG_ACTIVATION: u32 = 13;
+const GLOBAL_PRIMARY_SELECTION_MGR: u32 = 14;
 
 // DRM FourCC formats & modifiers for zwp_linux_dmabuf_v1
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
@@ -996,6 +999,26 @@ impl SharedHostBridge {
                 Ok(GuiHostMsg::DmabufCap { enabled }) => {
                     self.host_supports_dmabuf.store(enabled, Ordering::Release);
                 }
+                Ok(GuiHostMsg::ThemeUpdate { color_scheme }) => {
+                    if color_scheme <= rsl_proto::gui::THEME_PREFER_LIGHT {
+                        let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+                            .unwrap_or_else(|_| DEFAULT_XDG_RUNTIME_DIR.to_string());
+                        let theme_path = Path::new(&runtime_dir).join("rsl-theme-scheme");
+                        let tmp_path = Path::new(&runtime_dir).join(".rsl-theme-scheme.tmp");
+                        let _ = fs::remove_file(&tmp_path);
+                        use std::os::unix::fs::OpenOptionsExt;
+                        if let Ok(mut f) = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o644)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&tmp_path)
+                        {
+                            let _ = writeln!(f, "{color_scheme}");
+                            let _ = fs::rename(&tmp_path, &theme_path);
+                        }
+                    }
+                }
                 Ok(msg) => {
                     if let GuiHostMsg::FrameAck { window_id, seq } = msg
                         && window_id != 0
@@ -1022,7 +1045,8 @@ impl SharedHostBridge {
                         GuiHostMsg::HelloAck { .. }
                         | GuiHostMsg::ClipboardUpdate { .. }
                         | GuiHostMsg::Keymap { .. }
-                        | GuiHostMsg::DmabufCap { .. } => None,
+                        | GuiHostMsg::DmabufCap { .. }
+                        | GuiHostMsg::ThemeUpdate { .. } => None,
                     };
                     if let Some(wid) = target_id {
                         let sink = self
@@ -1882,6 +1906,13 @@ enum ObjKind {
     FractionalScale,
     Viewporter,
     Viewport,
+    CursorShapeMgr,
+    CursorShapeDevice,
+    XdgActivation,
+    XdgActivationToken,
+    PrimarySelectionMgr,
+    PrimarySelectionSource,
+    PrimarySelectionDevice,
 }
 
 /// Wayland wire-format message encoder/decoder helpers.
@@ -2920,6 +2951,13 @@ impl WaylandClient {
                     (GLOBAL_XDG_DECORATION_MGR, "zxdg_decoration_manager_v1", 1),
                     (GLOBAL_FRACTIONAL_SCALE_MGR, "wp_fractional_scale_manager_v1", 1),
                     (GLOBAL_VIEWPORTER, "wp_viewporter", 1),
+                    (GLOBAL_CURSOR_SHAPE_MGR, "wp_cursor_shape_manager_v1", 1),
+                    (GLOBAL_XDG_ACTIVATION, "xdg_activation_v1", 1),
+                    (
+                        GLOBAL_PRIMARY_SELECTION_MGR,
+                        "zwp_primary_selection_device_manager_v1",
+                        1,
+                    ),
                 ];
                 for (name, iface, ver) in globals {
                     let mut g = WlMsgWriter::new(reg_id, 0);
@@ -2999,6 +3037,15 @@ impl WaylandClient {
                     }
                     GLOBAL_VIEWPORTER => {
                         self.insert_obj(new_id, ObjKind::Viewporter)?;
+                    }
+                    GLOBAL_CURSOR_SHAPE_MGR => {
+                        self.insert_obj(new_id, ObjKind::CursorShapeMgr)?;
+                    }
+                    GLOBAL_XDG_ACTIVATION => {
+                        self.insert_obj(new_id, ObjKind::XdgActivation)?;
+                    }
+                    GLOBAL_PRIMARY_SELECTION_MGR => {
+                        self.insert_obj(new_id, ObjKind::PrimarySelectionMgr)?;
                     }
                     GLOBAL_LINUX_DMABUF if self.drm_render_dev_t.is_some() => {
                         self.insert_obj(new_id, ObjKind::LinuxDmabuf)?;
@@ -3991,6 +4038,129 @@ impl WaylandClient {
                 {
                     surf.pending_viewport_dst = Some(None);
                 }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            // wp_cursor_shape_manager_v1
+            (ObjKind::CursorShapeMgr, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::CursorShapeMgr, 1 | 2) => {
+                // get_pointer(cursor_shape_device: new_id, pointer: object)
+                let dev_id = r.u32()?;
+                let _ptr_id = r.u32()?;
+                self.insert_obj(dev_id, ObjKind::CursorShapeDevice)?;
+            }
+            // wp_cursor_shape_device_v1
+            (ObjKind::CursorShapeDevice, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::CursorShapeDevice, 1) => {
+                // set_shape(serial: uint, shape: uint)
+                let _serial = r.u32()?;
+                let shape = r.u32()?;
+                if shape <= rsl_proto::gui::MAX_CURSOR_SHAPE
+                    && let Some(surf_id) = self.focused_ptr_surface
+                {
+                    let wid = self
+                        .toplevels
+                        .values()
+                        .find(|tl| tl.surface_id == surf_id)
+                        .map(|tl| tl.window_id)
+                        .unwrap_or(0);
+                    if wid != 0 {
+                        let _ = self.bridge.send(GuiGuestMsg::CursorShape {
+                            window_id: wid,
+                            shape,
+                        });
+                    }
+                }
+            }
+            // xdg_activation_v1
+            (ObjKind::XdgActivation, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgActivation, 1) => {
+                // get_activation_token(id: new_id)
+                let tok_id = r.u32()?;
+                self.insert_obj(tok_id, ObjKind::XdgActivationToken)?;
+            }
+            (ObjKind::XdgActivation, 2) => {
+                // activate(token: string, surface: object)
+                let _token = r.string()?;
+                let surf_id = r.u32()?;
+                if let Some(wid) = self
+                    .toplevels
+                    .values()
+                    .find(|tl| tl.surface_id == surf_id)
+                    .map(|tl| tl.window_id)
+                    .filter(|&w| w != 0)
+                {
+                    let _ = self
+                        .bridge
+                        .send(GuiGuestMsg::WindowActivate { window_id: wid });
+                }
+            }
+            // xdg_activation_token_v1
+            (ObjKind::XdgActivationToken, 0) => {
+                // set_serial(serial, seat)
+                let _ = r.u32()?;
+                let _ = r.u32()?;
+            }
+            (ObjKind::XdgActivationToken, 1) => {
+                // set_app_id(app_id)
+                let _ = r.string()?;
+            }
+            (ObjKind::XdgActivationToken, 2) => {
+                // set_surface(surface)
+                let _ = r.u32()?;
+            }
+            (ObjKind::XdgActivationToken, 3) => {
+                // commit() -> emit done(token: string)
+                let token = format!("rsl-act-{obj_id}-{}", self.next_serial());
+                let mut done = WlMsgWriter::new(obj_id, 0);
+                done.string(&token);
+                self.send_wl(done.finish())?;
+            }
+            (ObjKind::XdgActivationToken, 4) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            // zwp_primary_selection_device_manager_v1
+            (ObjKind::PrimarySelectionMgr, 0) => {
+                // create_source(id: new_id)
+                let src_id = r.u32()?;
+                self.insert_obj(src_id, ObjKind::PrimarySelectionSource)?;
+            }
+            (ObjKind::PrimarySelectionMgr, 1) => {
+                // get_device(id: new_id, seat: object)
+                let dev_id = r.u32()?;
+                let _seat_id = r.u32()?;
+                self.insert_obj(dev_id, ObjKind::PrimarySelectionDevice)?;
+            }
+            (ObjKind::PrimarySelectionMgr, 2) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            // zwp_primary_selection_source_v1
+            (ObjKind::PrimarySelectionSource, 0) => {
+                // offer(mime_type)
+                let _mime = r.string()?;
+            }
+            (ObjKind::PrimarySelectionSource, 1) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            // zwp_primary_selection_device_v1
+            (ObjKind::PrimarySelectionDevice, 0) => {
+                // set_selection(source: object, serial: uint)
+                let _src_id = r.u32()?;
+                let _serial = r.u32()?;
+            }
+            (ObjKind::PrimarySelectionDevice, 1) => {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
             }
@@ -5713,7 +5883,9 @@ impl WaylandClient {
                     self.send_wl(WlMsgWriter::new(dd_id, 2).finish())?;
                 }
             }
-            GuiHostMsg::HelloAck { .. } | GuiHostMsg::DmabufCap { .. } => {}
+            GuiHostMsg::HelloAck { .. }
+            | GuiHostMsg::DmabufCap { .. }
+            | GuiHostMsg::ThemeUpdate { .. } => {}
         }
         Ok(())
     }
@@ -8892,6 +9064,202 @@ mod tests {
         dst.i32(110).i32(60);
         send_with_opt_fd(cfd, &dst.finish(), None).unwrap();
         send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        drop(client);
+        drop(server);
+        host_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cursor_shape_xdg_activation_primary_selection_and_theme() {
+        let dir = std::env::temp_dir().join(format!("rsl-wl-polish-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let host_sock = dir.join("host.sock");
+        let wl_sock = dir.join("wayland-0");
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+
+        let host_thread = thread::spawn(move || {
+            let (mut s, _) = host_listener.accept().unwrap();
+            let hello = read_gui_guest_msg(&mut s).unwrap();
+            assert!(matches!(hello, GuiGuestMsg::Hello { .. }));
+            write_gui_host_msg(
+                &mut s,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1280,
+                    screen_height: 800,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut s,
+                &GuiHostMsg::ThemeUpdate {
+                    color_scheme: rsl_proto::gui::THEME_PREFER_DARK,
+                },
+            )
+            .unwrap();
+
+            // Wait for WindowCreate, then send PointerEnter so cursor shape knows focused window
+            let mut wid = 0u32;
+            let mut got_cursor = None;
+            let mut got_activate = None;
+            while got_cursor.is_none() || got_activate.is_none() {
+                match read_gui_guest_msg(&mut s).unwrap() {
+                    GuiGuestMsg::WindowCreate { window_id, .. } => {
+                        wid = window_id;
+                        write_gui_host_msg(
+                            &mut s,
+                            &GuiHostMsg::PointerEnter {
+                                window_id,
+                                x: 10.0,
+                                y: 10.0,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    GuiGuestMsg::CursorShape { window_id, shape } => {
+                        got_cursor = Some((window_id, shape));
+                    }
+                    GuiGuestMsg::WindowActivate { window_id } => {
+                        got_activate = Some(window_id);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(got_cursor, Some((wid, rsl_proto::gui::CURSOR_SHAPE_POINTER)));
+            assert_eq!(got_activate, Some(wid));
+        });
+
+        let server = WaylandBridge::start(
+            wl_sock.clone(),
+            GuiHostEndpoint::Unix(host_sock.clone()),
+        )
+        .unwrap();
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(1), shm(2), xdg_wm_base(3), seat(4), cursor_shape_mgr(12), xdg_activation(13), primary_selection_mgr(14)
+        let mut get_reg = WlMsgWriter::new(1, 1);
+        get_reg.u32(2);
+        send_with_opt_fd(cfd, &get_reg.finish(), None).unwrap();
+        let mut sync = WlMsgWriter::new(1, 0);
+        sync.u32(3);
+        send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 3 && op == 0 {
+                break;
+            }
+        }
+
+        for (global, iface, ver, new_id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+            (GLOBAL_CURSOR_SHAPE_MGR, "wp_cursor_shape_manager_v1", 1, 14),
+            (GLOBAL_XDG_ACTIVATION, "xdg_activation_v1", 1, 15),
+            (
+                GLOBAL_PRIMARY_SELECTION_MGR,
+                "zwp_primary_selection_device_manager_v1",
+                1,
+                16,
+            ),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(global).string(iface).u32(ver).u32(new_id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+
+        // Create pointer(17), surface(20), xdg_surface(21), xdg_toplevel(22)
+        let mut gp = WlMsgWriter::new(13, 0);
+        gp.u32(17);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gxs = WlMsgWriter::new(12, 2);
+        gxs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(21, 1);
+        gtl.u32(22);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        // Attach a 2x2 wl_shm buffer so WindowCreate is emitted on commit
+        let shm_path = dir.join("shm.bin");
+        fs::write(&shm_path, [0xffu8; 16]).unwrap();
+        let shm_file = fs::OpenOptions::new().read(true).write(true).open(&shm_path).unwrap();
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(25).i32(16);
+        send_with_opt_fd(cfd, &cp.finish(), Some(shm_file.as_raw_fd())).unwrap();
+        let mut cb = WlMsgWriter::new(25, 0);
+        cb.u32(26).i32(0).i32(2).i32(2).i32(8).u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
+        let mut att = WlMsgWriter::new(20, 1);
+        att.u32(26).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Wait for wl_pointer.enter(oid=17, op=0)
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 17 && op == 0 {
+                break;
+            }
+        }
+
+        // wp_cursor_shape_manager_v1.get_pointer(30, pointer=17) + set_shape(serial=1, CURSOR_SHAPE_POINTER)
+        let mut gcp = WlMsgWriter::new(14, 1);
+        gcp.u32(30).u32(17);
+        send_with_opt_fd(cfd, &gcp.finish(), None).unwrap();
+        let mut set_sh = WlMsgWriter::new(30, 1);
+        set_sh.u32(1).u32(rsl_proto::gui::CURSOR_SHAPE_POINTER);
+        send_with_opt_fd(cfd, &set_sh.finish(), None).unwrap();
+
+        // xdg_activation_v1.get_activation_token(31) -> commit() -> expect done(token) -> activate(token, surf=20)
+        let mut gat = WlMsgWriter::new(15, 1);
+        gat.u32(31);
+        send_with_opt_fd(cfd, &gat.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(31, 3).finish(), None).unwrap();
+        let token = loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 31 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                break r.string().unwrap();
+            }
+        };
+        assert!(!token.is_empty());
+        let mut act = WlMsgWriter::new(15, 2);
+        act.string(&token).u32(20);
+        send_with_opt_fd(cfd, &act.finish(), None).unwrap();
+
+        // zwp_primary_selection_device_manager_v1: create_source(40), get_device(41, seat=13), offer, set_selection
+        let mut cps = WlMsgWriter::new(16, 0);
+        cps.u32(40);
+        send_with_opt_fd(cfd, &cps.finish(), None).unwrap();
+        let mut gpd = WlMsgWriter::new(16, 1);
+        gpd.u32(41).u32(13);
+        send_with_opt_fd(cfd, &gpd.finish(), None).unwrap();
+        let mut off = WlMsgWriter::new(40, 0);
+        off.string("text/plain;charset=utf-8");
+        send_with_opt_fd(cfd, &off.finish(), None).unwrap();
+        let mut setsel = WlMsgWriter::new(41, 0);
+        setsel.u32(40).u32(2);
+        send_with_opt_fd(cfd, &setsel.finish(), None).unwrap();
+
+        // Final sync to ensure primary selection requests were processed cleanly without error
+        let mut sync2 = WlMsgWriter::new(1, 0);
+        sync2.u32(99);
+        send_with_opt_fd(cfd, &sync2.finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 99 && op == 0 {
+                break;
+            }
+        }
 
         drop(client);
         drop(server);
