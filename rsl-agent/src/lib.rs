@@ -1019,9 +1019,9 @@ pub fn augment_browser_gpu_args(
     }
     if has_hw_venus {
         // Route ANGLE through Mesa Zink -> hardware VirtIO-GPU Venus for WebGL,
-        // WebGPU, and GPU compositing. Omit --enable-gpu-rasterization so 2D DOM
-        // tiles (e.g. HTML overlays over WebGL canvases) rasterize on guest CPU
-        // without Skia/WebGL texture aliasing artefacts under Zink -> Venus.
+        // WebGPU, and GPU compositing. Explicitly pass --disable-gpu-rasterization
+        // (since --ignore-gpu-blocklist otherwise enables it by default) so 2D DOM
+        // overlays rasterize cleanly on guest CPU without Zink/NVK texture aliasing.
         for (flag, arg) in [
             ("--ignore-gpu-blocklist", "--ignore-gpu-blocklist"),
             ("--use-gl", "--use-gl=angle"),
@@ -1030,6 +1030,9 @@ pub fn augment_browser_gpu_args(
             if !has_flag(flag) {
                 out.push(arg.to_string());
             }
+        }
+        if !has_flag("--enable-gpu-rasterization") && !has_flag("--disable-gpu-rasterization") {
+            out.push("--disable-gpu-rasterization".to_string());
         }
         if has_hw_vaapi {
             if !has_flag("--enable-features") {
@@ -1986,7 +1989,7 @@ mod tests {
                 "https://example.com",
             ]
         );
-        // With hardware Venus (no HW VA-API): WebGPU + ANGLE-GL (Zink->Venus)
+        // With hardware Venus (no HW VA-API): WebGPU + ANGLE-GL (Zink->Venus) + explicit --disable-gpu-rasterization
         let hw = augment_browser_gpu_args(&chrome, true, false);
         assert_eq!(
             hw,
@@ -1997,6 +2000,7 @@ mod tests {
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
                 "--use-angle=gl",
+                "--disable-gpu-rasterization",
                 "https://example.com",
             ]
         );
@@ -2011,6 +2015,7 @@ mod tests {
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
                 "--use-angle=gl",
+                "--disable-gpu-rasterization",
                 "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks",
                 "--render-node-override=/dev/dri/renderD128",
                 "https://example.com",
