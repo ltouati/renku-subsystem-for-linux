@@ -1018,14 +1018,14 @@ pub fn augment_browser_gpu_args(
         out.push("--disable-features=WebRtcPipeWireCamera".to_string());
     }
     if has_hw_venus {
-        // Route ANGLE through Mesa Zink -> hardware VirtIO-GPU Venus so
-        // glReadPixels uses HOST_CACHED (WB) staging buffers while Ozone Wayland
-        // presents over wl_shm -> IVSHMEM zero-copy.
+        // Route ANGLE through Mesa Zink -> hardware VirtIO-GPU Venus for WebGL,
+        // WebGPU, and GPU compositing. Omit --enable-gpu-rasterization so 2D DOM
+        // tiles (e.g. HTML overlays over WebGL canvases) rasterize on guest CPU
+        // without Skia/WebGL texture aliasing artefacts under Zink -> Venus.
         for (flag, arg) in [
             ("--ignore-gpu-blocklist", "--ignore-gpu-blocklist"),
             ("--use-gl", "--use-gl=angle"),
             ("--use-angle", "--use-angle=gl"),
-            ("--enable-gpu-rasterization", "--enable-gpu-rasterization"),
         ] {
             if !has_flag(flag) {
                 out.push(arg.to_string());
@@ -1986,7 +1986,7 @@ mod tests {
                 "https://example.com",
             ]
         );
-        // With hardware Venus (no HW VA-API): WebGPU + ANGLE-GL (Zink->Venus) + GPU rasterization
+        // With hardware Venus (no HW VA-API): WebGPU + ANGLE-GL (Zink->Venus)
         let hw = augment_browser_gpu_args(&chrome, true, false);
         assert_eq!(
             hw,
@@ -1997,7 +1997,6 @@ mod tests {
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
                 "--use-angle=gl",
-                "--enable-gpu-rasterization",
                 "https://example.com",
             ]
         );
@@ -2012,7 +2011,6 @@ mod tests {
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
                 "--use-angle=gl",
-                "--enable-gpu-rasterization",
                 "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks",
                 "--render-node-override=/dev/dri/renderD128",
                 "https://example.com",

@@ -328,6 +328,19 @@ impl HostStream {
             }
         }
     }
+
+    fn shutdown(&self) {
+        match self {
+            Self::Unix(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Fd(fd) => {
+                unsafe {
+                    let _ = libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR);
+                }
+            }
+        }
+    }
 }
 
 impl Read for HostStream {
@@ -954,7 +967,16 @@ impl SharedHostBridge {
                 break;
             };
             if let Err(e) = write_gui_guest_msg(&mut writer, &msg) {
+                if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput) {
+                    // Encoding failed before touching the socket; keep the healthy host
+                    // connection alive and drop only the malformed message.
+                    WaylandClient::log_client_disconnect(None, "host_writer_loop_drop", &e);
+                    continue;
+                }
                 WaylandClient::log_client_disconnect(None, "host_writer_loop", &e);
+                // Shut down both halves so `host_reader_loop` unblocks and the host
+                // sees EOF before any reconnect calls `ensure_connected()`.
+                writer.shutdown();
                 break;
             }
         }
@@ -9284,5 +9306,48 @@ mod tests {
         drop(server);
         host_thread.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_host_writer_loop_survives_invalid_data_without_killing_connection() {
+        let (host_end, guest_end) = UnixStream::pair().unwrap();
+        let _ = host_end.set_read_timeout(Some(Duration::from_secs(3)));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new(
+            GuiHostEndpoint::Unix(PathBuf::from("/nonexistent")),
+            Arc::clone(&stop),
+        );
+        {
+            let mut q = bridge.tx.lock().unwrap();
+            q.writer_active = true;
+            // Enqueue an un-encodable message (window_id == 0 fails encode_guest_msg with
+            // InvalidData before touching the socket) followed by a valid message.
+            q.msgs.push_back(GuiGuestMsg::WindowActivate { window_id: 0 });
+            q.msgs.push_back(GuiGuestMsg::WindowTitle {
+                window_id: 1,
+                title: "survived".into(),
+            });
+        }
+
+        let b = Arc::clone(&bridge);
+        let writer_handle = thread::spawn(move || {
+            b.host_writer_loop(HostStream::Unix(guest_end));
+        });
+
+        let mut host_reader = host_end;
+        let received = read_gui_guest_msg(&mut host_reader)
+            .expect("host_writer_loop must drop InvalidData message and still send valid messages");
+        assert_eq!(
+            received,
+            GuiGuestMsg::WindowTitle {
+                window_id: 1,
+                title: "survived".into(),
+            }
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        bridge.tx_data_cv.notify_all();
+        writer_handle.join().unwrap();
     }
 }

@@ -19,6 +19,9 @@ pub const MAX_GUI_CLIPBOARD_LEN: usize = 1024 * 1024;
 pub const MAX_GUI_ICON_BYTES: usize = 256 * 1024;
 pub const MAX_GUI_APP_ID_LEN: usize = 256;
 pub const MAX_GUI_FRAME_LEN: usize = 32 * 1024 * 1024 + 64;
+/// Maximum virtual backing-store size (`stride * height`) for zero-copy DMA-BUF
+/// descriptors (`WindowFrameDmabuf`), which carry only a 33-byte header over vsock.
+pub const MAX_DMABUF_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 pub const TAG_GUI_HELLO: u8 = 0x01;
@@ -373,6 +376,30 @@ fn validate_frame_geometry(g: FrameGeometry) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_dmabuf_geometry(buf_width: u32, buf_height: u32, stride: u32) -> io::Result<()> {
+    if buf_width == 0
+        || buf_height == 0
+        || buf_width > MAX_GUI_DIM
+        || buf_height > MAX_GUI_DIM
+    {
+        return Err(invalid_data("dmabuf dimension out of range"));
+    }
+    let min_stride = buf_width
+        .checked_mul(4)
+        .ok_or_else(|| invalid_data("dmabuf width * 4 overflow"))?;
+    let max_stride = MAX_GUI_DIM * 4;
+    if stride < min_stride || stride > max_stride {
+        return Err(invalid_data("dmabuf stride out of allowed range"));
+    }
+    let expected_bytes = (stride as usize)
+        .checked_mul(buf_height as usize)
+        .ok_or_else(|| invalid_data("dmabuf frame byte count overflow"))?;
+    if expected_bytes > MAX_DMABUF_FRAME_BYTES {
+        return Err(invalid_data("dmabuf frame exceeds MAX_DMABUF_FRAME_BYTES"));
+    }
+    Ok(())
+}
+
 fn validate_icon_bytes(png_bytes: &[u8]) -> io::Result<()> {
     if png_bytes.len() < PNG_SIGNATURE.len() || png_bytes.len() > MAX_GUI_ICON_BYTES {
         return Err(invalid_data("gui icon payload length out of range"));
@@ -518,19 +545,7 @@ pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
             if *res_id == 0 {
                 return Err(invalid_data("dmabuf res_id must be non-zero"));
             }
-            let expected_bytes = (*stride as usize)
-                .checked_mul(*buf_height as usize)
-                .ok_or_else(|| invalid_data("dmabuf frame byte count overflow"))?;
-            validate_frame_geometry(FrameGeometry {
-                buf_width: *buf_width,
-                buf_height: *buf_height,
-                damage_x: 0,
-                damage_y: 0,
-                damage_w: *buf_width,
-                damage_h: *buf_height,
-                stride: *stride,
-                pixel_len: expected_bytes,
-            })?;
+            validate_dmabuf_geometry(*buf_width, *buf_height, *stride)?;
             out.push(TAG_GUI_WINDOW_FRAME_DMABUF);
             push_u32(&mut out, *window_id);
             push_u32(&mut out, *res_id);
@@ -700,19 +715,7 @@ pub fn decode_guest_msg(payload: &[u8]) -> io::Result<GuiGuestMsg> {
             if res_id == 0 {
                 return Err(invalid_data("dmabuf res_id must be non-zero"));
             }
-            let expected_bytes = (stride as usize)
-                .checked_mul(buf_height as usize)
-                .ok_or_else(|| invalid_data("dmabuf frame byte count overflow"))?;
-            validate_frame_geometry(FrameGeometry {
-                buf_width,
-                buf_height,
-                damage_x: 0,
-                damage_y: 0,
-                damage_w: buf_width,
-                damage_h: buf_height,
-                stride,
-                pixel_len: expected_bytes,
-            })?;
+            validate_dmabuf_geometry(buf_width, buf_height, stride)?;
             GuiGuestMsg::WindowFrameDmabuf {
                 window_id,
                 res_id,
@@ -1365,5 +1368,44 @@ mod tests {
             assert_eq!(decode_host_msg(&enc).expect("decode ThemeUpdate"), th);
         }
         assert!(encode_host_msg(&GuiHostMsg::ThemeUpdate { color_scheme: 3 }).is_err());
+    }
+
+    #[test]
+    fn test_window_frame_dmabuf_allows_large_tiled_stride_over_32mib() {
+        // Maximized 2560x1440 NVK tiled DMA-BUF (e.g. stride=32768 -> 47 MiB virtual buffer)
+        // and 4K 3840x2160 (stride=16384 -> 35 MiB): WindowFrameDmabuf carries only a 33-byte
+        // descriptor over vsock, NOT pixel bytes, so it must NOT be rejected by MAX_GUI_FRAME_LEN.
+        for (w, h, stride) in [(2560u32, 1440u32, 32_768u32), (3840, 2160, 16_384)] {
+            let msg = GuiGuestMsg::WindowFrameDmabuf {
+                window_id: 1,
+                res_id: 42,
+                buf_width: w,
+                buf_height: h,
+                stride,
+                drm_format: 0x3432_5258,
+                flags: 0,
+                seq: 7,
+            };
+            let enc = encode_guest_msg(&msg).expect("WindowFrameDmabuf should encode");
+            assert_eq!(
+                decode_guest_msg(&enc).expect("WindowFrameDmabuf should decode"),
+                msg
+            );
+        }
+
+        // Still reject invalid dimensions / excessive stride.
+        assert!(
+            encode_guest_msg(&GuiGuestMsg::WindowFrameDmabuf {
+                window_id: 1,
+                res_id: 42,
+                buf_width: 2560,
+                buf_height: 1440,
+                stride: MAX_GUI_DIM * 4 + 4,
+                drm_format: 0x3432_5258,
+                flags: 0,
+                seq: 8,
+            })
+            .is_err()
+        );
     }
 }

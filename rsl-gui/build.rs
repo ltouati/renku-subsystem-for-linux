@@ -6,7 +6,7 @@ use std::process::Command;
 
 fn resolve_devel_headers_root(nvmm: &str) -> String {
     let direct = format!("{nvmm}/develop/headers");
-    if Path::new(&direct).is_dir() {
+    if Path::new(&direct).join("os/app/Application.h").is_file() {
         return direct;
     }
     format!(
