@@ -504,6 +504,14 @@ impl IvshmemRing {
                 && device.trim().eq_ignore_ascii_case("0x1110")
             {
                 let _ = fs::write(dir.join("enable"), b"1");
+                // Prefer Write-Combining (`resource2_wc`) when guest PAT is enabled so
+                // 20+ MB framebuffer writes stream at WC bandwidth instead of uncached UC-.
+                let wc_path = dir.join("resource2_wc");
+                if wc_path.exists()
+                    && let Ok(ring) = Self::from_path(&wc_path, IVSHMEM_SLOT_BYTES)
+                {
+                    return Some(ring);
+                }
                 if let Ok(ring) = Self::from_path(&dir.join("resource2"), IVSHMEM_SLOT_BYTES) {
                     return Some(ring);
                 }
@@ -727,6 +735,110 @@ impl SharedHostBridge {
                     if src_off + row_bytes <= src_pixels.len() {
                         dst[dst_off..dst_off + row_bytes]
                             .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
+                    }
+                }
+            }
+            msgs.push(GuiGuestMsg::WindowFrameShm {
+                window_id: wid,
+                buf_width: buf_w,
+                buf_height: buf_h,
+                damage_x: dx,
+                damage_y: dy + y_off,
+                damage_w: dw,
+                damage_h: strip_h,
+                stride: row_bytes as u32,
+                shm_offset: shm_off,
+                seq,
+            });
+            y_off += strip_h;
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.in_flight_shm.fetch_add(num_strips, Ordering::AcqRel);
+        drop(guard);
+        let mut sent = 0u32;
+        for m in msgs {
+            if self.send(m).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent < num_strips {
+            let unsent = num_strips - sent;
+            #[allow(deprecated)]
+            let _ = self
+                .in_flight_shm
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(unsent))
+                });
+        }
+        Some(sent)
+    }
+
+    /// Stream a `wl_shm` buffer directly from `pool` into the IVSHMEM ring in a single pass,
+    /// bypassing the intermediate `SurfaceFrame.pixels` copy on steady-state single-surface commits.
+    #[allow(clippy::too_many_arguments)]
+    fn try_send_frame_shm_from_pool(
+        self: &Arc<Self>,
+        wid: u32,
+        buf_size: (u32, u32),
+        damage: (u32, u32, u32, u32),
+        src_origin: (u32, u32),
+        pool: &ShmPool,
+        pool_offset: usize,
+        src_stride: usize,
+    ) -> Option<u32> {
+        let host_sz = self.host_shm_size.load(Ordering::Acquire) as usize;
+        if host_sz == 0 {
+            return None;
+        }
+        let (buf_w, buf_h) = buf_size;
+        let (dx, dy, dw, dh) = damage;
+        let (src_x, src_y) = src_origin;
+        if dw == 0 || dh == 0 {
+            return Some(0);
+        }
+        let row_bytes = (dw as usize).checked_mul(4)?;
+        // For unsealed SHM fds (`ptr == null`), only use the direct path when the entire
+        // strip is contiguous so we never fall back to `dh` row-by-row `pread(2)` syscalls.
+        if pool.ptr.is_null() && !(src_x == 0 && src_stride == row_bytes) {
+            return None;
+        }
+        let mut guard = self.ivshmem.lock().ok()?;
+        let ring = guard.as_mut()?;
+        let effective_len = ring.len.min(host_sz);
+        if effective_len < ring.slot_bytes || row_bytes > ring.slot_bytes {
+            return None;
+        }
+        let max_rows = (ring.slot_bytes / row_bytes).max(1) as u32;
+        let num_strips = dh.div_ceil(max_rows);
+        let in_flight = self.in_flight_shm.load(Ordering::Acquire) as usize;
+        if (num_strips as usize) > ring.num_slots
+            || in_flight.saturating_add(num_strips as usize) > ring.num_slots
+        {
+            return None;
+        }
+        let mut msgs = Vec::with_capacity(num_strips as usize);
+        let mut y_off = 0u32;
+        while y_off < dh {
+            let strip_h = (dh - y_off).min(max_rows);
+            let needed = row_bytes * (strip_h as usize);
+            let (shm_off, seq, dst) = ring.alloc_slot(needed)?;
+            if (shm_off as usize) + needed > effective_len {
+                return None;
+            }
+            if src_x == 0 && src_stride == row_bytes {
+                let src_off = pool_offset
+                    .checked_add(((src_y + y_off) as usize).checked_mul(src_stride)?)?;
+                if !pool.read_at(src_off, &mut dst[..needed]) {
+                    return None;
+                }
+            } else {
+                for row in 0..(strip_h as usize) {
+                    let src_off = pool_offset
+                        .checked_add(((src_y + y_off) as usize + row).checked_mul(src_stride)?)?
+                        .checked_add((src_x as usize).checked_mul(4)?)?;
+                    let dst_off = row * row_bytes;
+                    if !pool.read_at(src_off, &mut dst[dst_off..dst_off + row_bytes]) {
+                        return None;
                     }
                 }
             }
@@ -4669,6 +4781,101 @@ impl WaylandClient {
         }
     }
 
+    /// Fast single-pass `wl_shm` -> IVSHMEM presentation for steady-state single-surface
+    /// toplevel commits (avoids copying into `SurfaceFrame.pixels` and re-copying to IVSHMEM).
+    fn try_direct_shm_present(
+        &self,
+        surf_id: u32,
+        buf_id: u32,
+        damage_rects: &[(i32, i32, i32, i32)],
+    ) -> Option<(u32, u32)> {
+        let info = self.buffers.get(&buf_id)?;
+        let BufferBacking::Shm(ref pool_rc) = info.backing else {
+            return None;
+        };
+        let bw = info.width;
+        let bh = info.height;
+        if bw <= 1 || bh <= 1 || bw > MAX_GUI_DIM || bh > MAX_GUI_DIM {
+            return None;
+        }
+        let surf = self.surfaces.get(&surf_id)?;
+        // Require `last_frame` to already exist with matching dimensions so first-frame
+        // setup, resizes, and subsequent popup compositing always have a valid backing.
+        let lf = surf.last_frame.as_ref()?;
+        if lf.width != bw || lf.height != bh || surf.last_dmabuf.is_some() {
+            return None;
+        }
+        let root_xs_id = surf.xdg_surface_id?;
+        let tl_id = self.xdg_surfaces.get(&root_xs_id)?.toplevel_id?;
+        let tl = self.toplevels.get(&tl_id)?;
+        let cur_gen = self.bridge.conn_gen.load(Ordering::Acquire);
+        if tl.surface_id != surf_id || cur_gen == 0 || tl.created_on_gen != cur_gen {
+            return None;
+        }
+        let mut sub_layers: Vec<(u32, i32, i32)> = Vec::new();
+        self.collect_subsurface_layers(surf_id, 0, 0, 0, &mut sub_layers);
+        if sub_layers
+            .iter()
+            .any(|(sid, _, _)| self.surfaces.get(sid).is_some_and(|s| s.last_frame.is_some()))
+        {
+            return None;
+        }
+        let mut popup_layers: Vec<(u32, i32, i32)> = Vec::new();
+        self.collect_popup_layers(root_xs_id, &mut popup_layers);
+        if popup_layers
+            .iter()
+            .any(|(sid, _, _)| self.surfaces.get(sid).is_some_and(|s| s.last_frame.is_some()))
+        {
+            return None;
+        }
+        let root_scale = self.surface_scale(surf_id);
+        let (crop_x, crop_y, out_w, out_h) = match self
+            .xdg_surfaces
+            .get(&root_xs_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => {
+                let pgx = (gx as f32 * root_scale).round() as i32;
+                let pgy = (gy as f32 * root_scale).round() as i32;
+                let pgw = (gw as f32 * root_scale).round().max(2.0) as u32;
+                let pgh = (gh as f32 * root_scale).round().max(2.0) as u32;
+                let avail_w = bw.saturating_sub(pgx as u32);
+                let avail_h = bh.saturating_sub(pgy as u32);
+                if avail_w >= 2 && avail_h >= 2 {
+                    (pgx, pgy, pgw.min(avail_w), pgh.min(avail_h))
+                } else {
+                    (0, 0, bw, bh)
+                }
+            }
+            _ => (0, 0, bw, bh),
+        };
+        if tl.last_sent_size != (out_w, out_h) || tl.last_crop != (crop_x, crop_y) {
+            return None;
+        }
+        let translated = self.translate_surface_damage(tl_id, surf_id, damage_rects);
+        let (dx, dy, dw, dh) = if let Some(rects) = translated.as_deref() {
+            compute_clipped_damage(out_w, out_h, rects)
+        } else {
+            (0, 0, out_w, out_h)
+        };
+        if dw == 0 || dh == 0 {
+            return Some((tl_id, 0));
+        }
+        let src_x = (crop_x as u32).saturating_add(dx);
+        let src_y = (crop_y as u32).saturating_add(dy);
+        let pool = pool_rc.borrow();
+        let strips = self.bridge.try_send_frame_shm_from_pool(
+            tl.window_id,
+            (out_w, out_h),
+            (dx, dy, dw, dh),
+            (src_x, src_y),
+            &pool,
+            info.offset,
+            info.stride as usize,
+        )?;
+        Some((tl_id, strips))
+    }
+
     fn send_frame_strips(
         &self,
         wid: u32,
@@ -5180,37 +5387,16 @@ impl WaylandClient {
             .and_then(|s| s.last_frame.as_ref())
             .map(|f| (f.width, f.height));
         let mut committed_new_frame = false;
+        let mut direct_presented_tl: Option<(u32, u32)> = None;
         if let Some(opt_buf) = pending_buf {
             match opt_buf {
                 Some(buf_id) => {
-                    self.update_surface_frame(surf_id, buf_id, &damage_rects);
-                    committed_new_frame = true;
-                    let is_zero_copy_dmabuf = self
-                        .surfaces
-                        .get(&surf_id)
-                        .is_some_and(|s| s.last_dmabuf.is_some());
-                    if is_zero_copy_dmabuf {
-                        // Keep a 2-deep hold ring (in-flight + currently scanning out on host)
-                        // so triple-buffered clients like Chrome never clear or draw into the
-                        // dmabuf while venus_guestd is still blitting it to the display.
-                        let mut to_release = Vec::new();
-                        if let Some(surf) = self.surfaces.get_mut(&surf_id) {
-                            if !surf.active_dmabuf_bufs.contains(&buf_id) {
-                                surf.active_dmabuf_bufs.push_back(buf_id);
-                            }
-                            while surf.active_dmabuf_bufs.len() > 2 {
-                                if let Some(old_id) = surf.active_dmabuf_bufs.pop_front() {
-                                    to_release.push(old_id);
-                                }
-                            }
-                        }
-                        for old_id in to_release {
-                            if old_id != buf_id && self.objects.contains_key(&old_id) {
-                                let rel = WlMsgWriter::new(old_id, 0);
-                                self.send_wl(rel.finish())?;
-                            }
-                        }
-                    } else {
+                    if !subsurface_moved
+                        && let Some((tl_id, strips)) =
+                            self.try_direct_shm_present(surf_id, buf_id, &damage_rects)
+                    {
+                        direct_presented_tl = Some((tl_id, strips));
+                        committed_new_frame = true;
                         let to_release: Vec<u32> = self
                             .surfaces
                             .get_mut(&surf_id)
@@ -5224,6 +5410,49 @@ impl WaylandClient {
                         }
                         let rel = WlMsgWriter::new(buf_id, 0);
                         self.send_wl(rel.finish())?;
+                    } else {
+                        self.update_surface_frame(surf_id, buf_id, &damage_rects);
+                        committed_new_frame = true;
+                        let is_zero_copy_dmabuf = self
+                            .surfaces
+                            .get(&surf_id)
+                            .is_some_and(|s| s.last_dmabuf.is_some());
+                        if is_zero_copy_dmabuf {
+                            // Keep a 2-deep hold ring (in-flight + currently scanning out on host)
+                            // so triple-buffered clients like Chrome never clear or draw into the
+                            // dmabuf while venus_guestd is still blitting it to the display.
+                            let mut to_release = Vec::new();
+                            if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                                if !surf.active_dmabuf_bufs.contains(&buf_id) {
+                                    surf.active_dmabuf_bufs.push_back(buf_id);
+                                }
+                                while surf.active_dmabuf_bufs.len() > 2 {
+                                    if let Some(old_id) = surf.active_dmabuf_bufs.pop_front() {
+                                        to_release.push(old_id);
+                                    }
+                                }
+                            }
+                            for old_id in to_release {
+                                if old_id != buf_id && self.objects.contains_key(&old_id) {
+                                    let rel = WlMsgWriter::new(old_id, 0);
+                                    self.send_wl(rel.finish())?;
+                                }
+                            }
+                        } else {
+                            let to_release: Vec<u32> = self
+                                .surfaces
+                                .get_mut(&surf_id)
+                                .map(|s| s.active_dmabuf_bufs.drain(..).collect())
+                                .unwrap_or_default();
+                            for old_id in to_release {
+                                if old_id != buf_id && self.objects.contains_key(&old_id) {
+                                    let rel = WlMsgWriter::new(old_id, 0);
+                                    self.send_wl(rel.finish())?;
+                                }
+                            }
+                            let rel = WlMsgWriter::new(buf_id, 0);
+                            self.send_wl(rel.finish())?;
+                        }
                     }
                 }
                 None => {
@@ -5348,8 +5577,9 @@ impl WaylandClient {
         }
 
         // Present owning toplevel using ONLY the translated dirty rectangle for sub-ms updates!
-        let mut presented_tl: Option<(u32, u32)> = None;
-        if (committed_new_frame || !damage_rects.is_empty() || subsurface_moved)
+        let mut presented_tl: Option<(u32, u32)> = direct_presented_tl.filter(|&(_, s)| s > 0);
+        if direct_presented_tl.is_none()
+            && (committed_new_frame || !damage_rects.is_empty() || subsurface_moved)
             && let Some(tl_id) = self.find_owning_toplevel(surf_id)
         {
             let translated_damage = if subsurface_moved {

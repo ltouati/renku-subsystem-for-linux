@@ -1183,6 +1183,17 @@ pub unsafe fn copy_shared_relaxed(src: *const u8, dst: &mut [u8]) {
         dst[i] = unsafe { (*src.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
         i += 1;
     }
+    while i + 32 <= len {
+        let w0 = unsafe { (*src.add(i).cast::<AtomicU64>()).load(Ordering::Relaxed) };
+        let w1 = unsafe { (*src.add(i + 8).cast::<AtomicU64>()).load(Ordering::Relaxed) };
+        let w2 = unsafe { (*src.add(i + 16).cast::<AtomicU64>()).load(Ordering::Relaxed) };
+        let w3 = unsafe { (*src.add(i + 24).cast::<AtomicU64>()).load(Ordering::Relaxed) };
+        dst[i..i + 8].copy_from_slice(&w0.to_ne_bytes());
+        dst[i + 8..i + 16].copy_from_slice(&w1.to_ne_bytes());
+        dst[i + 16..i + 24].copy_from_slice(&w2.to_ne_bytes());
+        dst[i + 24..i + 32].copy_from_slice(&w3.to_ne_bytes());
+        i += 32;
+    }
     while i + 8 <= len {
         let word = unsafe { (*src.add(i).cast::<AtomicU64>()).load(Ordering::Relaxed) };
         dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
@@ -1198,6 +1209,21 @@ pub unsafe fn copy_shared_relaxed(src: *const u8, dst: &mut [u8]) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn test_copy_shared_relaxed_unaligned_and_large() {
+        let src: Vec<u8> = (0..137u32).map(|i| (i * 31 + 7) as u8).collect();
+        for start in 0..8usize {
+            for len in [0, 1, 7, 8, 15, 31, 32, 33, 64, 129] {
+                if start + len > src.len() {
+                    continue;
+                }
+                let mut dst = vec![0u8; len];
+                unsafe { copy_shared_relaxed(src.as_ptr().add(start), &mut dst) };
+                assert_eq!(&dst[..], &src[start..start + len]);
+            }
+        }
+    }
 
     #[test]
     fn test_all_frame_variants_roundtrip() {

@@ -58,6 +58,23 @@ pub trait GuiBackend: Send + Sync {
         false
     }
     fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]);
+    /// Blit directly from a raw pointer (e.g. guest-writable IVSHMEM) without creating a Rust
+    /// `&[u8]` slice or intermediate scratch copy.
+    ///
+    /// # Safety
+    /// `pixels` must be valid for reads of `pixel_len` bytes for the duration of the call.
+    unsafe fn blit_window_raw(
+        &self,
+        wid: u32,
+        rect: BlitRect,
+        pixels: *const u8,
+        pixel_len: usize,
+        _flush: bool,
+    ) {
+        let mut scratch = vec![0u8; pixel_len];
+        unsafe { rsl_proto::copy_shared_relaxed(pixels, &mut scratch) };
+        self.blit_window(wid, rect, &scratch);
+    }
     fn destroy_window(&self, wid: u32);
     fn destroy_all_windows(&self);
     fn read_clipboard(&self) -> Option<String>;
@@ -309,7 +326,7 @@ pub mod renku {
             src_h: u32,
             flags: u32,
         ) -> u8;
-        fn be_win_blit(
+        fn be_win_blit_ex(
             app: *mut BeAppHandle,
             wid: u32,
             buf_w: u32,
@@ -321,6 +338,7 @@ pub mod renku {
             stride: u32,
             pixels: *const u8,
             pixel_len: usize,
+            flush: u8,
         );
         fn be_win_destroy(app: *mut BeAppHandle, wid: u32);
         fn be_win_destroy_all(app: *mut BeAppHandle);
@@ -796,8 +814,19 @@ pub mod renku {
         }
 
         fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]) {
+            unsafe { self.blit_window_raw(wid, rect, pixels.as_ptr(), pixels.len(), true) };
+        }
+
+        unsafe fn blit_window_raw(
+            &self,
+            wid: u32,
+            rect: BlitRect,
+            pixels: *const u8,
+            pixel_len: usize,
+            flush: bool,
+        ) {
             self.with_app(|app| unsafe {
-                be_win_blit(
+                be_win_blit_ex(
                     app,
                     wid,
                     rect.buf_w,
@@ -807,8 +836,9 @@ pub mod renku {
                     rect.dw,
                     rect.dh,
                     rect.stride,
-                    pixels.as_ptr(),
-                    pixels.len(),
+                    pixels,
+                    pixel_len,
+                    u8::from(flush),
                 );
             });
         }

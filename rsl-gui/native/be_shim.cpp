@@ -503,6 +503,7 @@ public:
         }
         if (has_3d_overlay_ == active) return;
         has_3d_overlay_ = active;
+        has_pending_dirty_ = false;
         Invalidate();
     }
 
@@ -514,7 +515,7 @@ public:
 
     void ApplyFrame(uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
                     uint32_t dw, uint32_t dh, uint32_t src_stride,
-                    const uint8_t* pixels, size_t pixel_len) {
+                    const uint8_t* pixels, size_t pixel_len, bool flush = true) {
         has_3d_overlay_ = false;
         overlay_token_ = 0;
         overlay_src_w_ = 0;
@@ -533,6 +534,7 @@ public:
 
         if (bitmap_ == nullptr || buf_w != bmp_w_ || buf_h != bmp_h_) {
             AllocateBitmap(buf_w, buf_h);
+            has_pending_dirty_ = false;
         }
         if (bitmap_ == nullptr) return;
         if (static_cast<uint64_t>(dx) + dw > bmp_w_
@@ -570,8 +572,18 @@ public:
         }
         BRect dirty(static_cast<float>(dx), static_cast<float>(dy),
                     static_cast<float>(dx + dw - 1), static_cast<float>(dy + dh - 1));
-        DrawBitmapAsync(bitmap_, dirty, dirty);
-        Flush();
+        if (has_pending_dirty_) {
+            pending_dirty_ = pending_dirty_ | dirty;
+        } else {
+            pending_dirty_ = dirty;
+            has_pending_dirty_ = true;
+        }
+        if (flush) {
+            BRect combined = pending_dirty_;
+            has_pending_dirty_ = false;
+            DrawBitmapAsync(bitmap_, combined, combined);
+            Flush();
+        }
     }
 
     void Draw(BRect updateRect) override {
@@ -706,6 +718,7 @@ public:
 
 private:
     void ReleaseBitmap() {
+        has_pending_dirty_ = false;
         if (bitmap_ != nullptr) {
             delete bitmap_;
             bitmap_ = nullptr;
@@ -772,6 +785,8 @@ private:
     uint32_t overlay_src_w_ = 0;
     uint32_t overlay_src_h_ = 0;
     uint32_t overlay_flags_ = 0;
+    bool has_pending_dirty_ = false;
+    BRect pending_dirty_;
     size_t bmp_bytes_ = 0;
     uint32_t buttons_down_ = 0;
 };
@@ -2369,7 +2384,7 @@ public:
 
     void BlitWindow(uint32_t wid, uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
                     uint32_t dw, uint32_t dh, uint32_t stride,
-                    const uint8_t* pixels, size_t pixel_len) {
+                    const uint8_t* pixels, size_t pixel_len, bool flush = true) {
         BMessenger msgr;
         {
             std::lock_guard<std::mutex> lock(win_mu_);
@@ -2395,7 +2410,7 @@ public:
                     }
                 }
                 win->SurfaceView()->ApplyFrame(
-                    buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len);
+                    buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len, flush);
             }
             if (looper != nullptr) looper->Unlock();
         }
@@ -3553,7 +3568,16 @@ void be_win_blit(BeAppHandle* app, uint32_t wid, uint32_t buf_w, uint32_t buf_h,
                  const uint8_t* pixels, size_t pixel_len) {
     if (app != nullptr) {
         reinterpret_cast<ShimApp*>(app)->BlitWindow(
-            wid, buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len);
+            wid, buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len, true);
+    }
+}
+
+void be_win_blit_ex(BeAppHandle* app, uint32_t wid, uint32_t buf_w, uint32_t buf_h,
+                    uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, uint32_t stride,
+                    const uint8_t* pixels, size_t pixel_len, uint8_t flush) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->BlitWindow(
+            wid, buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len, flush != 0);
     }
 }
 

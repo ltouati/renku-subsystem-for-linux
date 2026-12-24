@@ -115,8 +115,25 @@ mod platform {
             self.len
         }
 
+        /// Invoke `f` with a bounds-checked raw pointer into the cloned IVSHMEM area without
+        /// creating a Rust `&[u8]` over guest-writable memory.
+        pub fn with_raw_range<R>(
+            &self,
+            offset: usize,
+            len: usize,
+            f: impl FnOnce(*const u8, usize) -> R,
+        ) -> Option<R> {
+            let end = offset.checked_add(len)?;
+            if end > self.len {
+                return None;
+            }
+            let src = unsafe { self.ptr.add(offset) };
+            Some(f(src, len))
+        }
+
         /// Copy `dst.len()` bytes starting at `offset` out of guest-writable IVSHMEM using
         /// relaxed atomic loads so Rust never creates a `&[u8]` over concurrently mutated memory.
+        #[allow(dead_code)]
         pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> bool {
             let Some(end) = offset.checked_add(dst.len()) else {
                 return false;
@@ -167,6 +184,21 @@ mod platform {
             self.buf.len()
         }
 
+        pub fn with_raw_range<R>(
+            &self,
+            offset: usize,
+            len: usize,
+            f: impl FnOnce(*const u8, usize) -> R,
+        ) -> Option<R> {
+            let end = offset.checked_add(len)?;
+            if end > self.buf.len() {
+                return None;
+            }
+            let src = unsafe { self.buf.as_ptr().add(offset) };
+            Some(f(src, len))
+        }
+
+        #[allow(dead_code)]
         pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> bool {
             let Some(end) = offset.checked_add(dst.len()) else {
                 return false;
@@ -236,7 +268,21 @@ impl ShmAttachment {
         self.mapped.as_ref().map_or(0, |m| m.len())
     }
 
+    /// Invoke `f` with a bounds-checked raw pointer into the cloned IVSHMEM area while holding
+    /// `&self`, allowing single-pass blits without an intermediate scratch copy.
+    pub fn with_raw_range<R>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(*const u8, usize) -> R,
+    ) -> Option<R> {
+        self.mapped
+            .as_ref()
+            .and_then(|m| m.with_raw_range(offset, len, f))
+    }
+
     /// Safely snapshot `dst.len()` bytes from `offset` in the cloned IVSHMEM area into `dst`.
+    #[allow(dead_code)]
     pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> bool {
         self.mapped
             .as_ref()
@@ -247,6 +293,17 @@ impl ShmAttachment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_with_raw_range_bounds_and_data() {
+        let shm = ShmAttachment::from_test_bytes(vec![10, 20, 30, 40, 50]);
+        let got = shm.with_raw_range(1, 3, |ptr, len| unsafe {
+            std::slice::from_raw_parts(ptr, len).to_vec()
+        });
+        assert_eq!(got, Some(vec![20, 30, 40]));
+        assert!(shm.with_raw_range(3, 3, |_, _| ()).is_none());
+        assert!(shm.with_raw_range(usize::MAX, 1, |_, _| ()).is_none());
+    }
 
     #[test]
     fn test_parse_shm_descriptor_validation() {

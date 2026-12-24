@@ -260,6 +260,12 @@ impl VenusScanoutClient {
 }
 
 #[must_use]
+fn has_queued_shm_for_window(next_buf: &[u8], window_id: u32) -> bool {
+    next_buf.len() >= 9
+        && next_buf[4] == rsl_proto::gui::TAG_GUI_WINDOW_FRAME_SHM
+        && u32::from_le_bytes([next_buf[5], next_buf[6], next_buf[7], next_buf[8]]) == window_id
+}
+
 fn has_valid_png_signature(bytes: &[u8]) -> bool {
     bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
 }
@@ -639,9 +645,9 @@ impl GuiSession {
             self.sender.send(&GuiHostMsg::DmabufCap { enabled: true });
         }
 
-        let mut shm_scratch: Vec<u8> = Vec::new();
+        let mut reader = std::io::BufReader::with_capacity(4096, stream);
         while !self.stop.load(Ordering::SeqCst) {
-            let msg = match read_gui_guest_msg(&mut stream) {
+            let msg = match read_gui_guest_msg(&mut reader) {
                 Ok(m) => m,
                 Err(_) => break,
             };
@@ -737,27 +743,29 @@ impl GuiSession {
                     if let Some(len) = copy_len
                         && len > 0
                         && len <= MAX_SHM_COPY_BYTES
+                        && let Ok(shm) = self.shm.lock()
                     {
-                        shm_scratch.resize(len, 0);
-                        let copied = self
-                            .shm
-                            .lock()
-                            .is_ok_and(|shm| shm.copy_range(shm_offset as usize, &mut shm_scratch));
-                        if copied {
-                            self.backend.blit_window(
-                                window_id,
-                                BlitRect {
-                                    buf_w: buf_width,
-                                    buf_h: buf_height,
-                                    dx: damage_x,
-                                    dy: damage_y,
-                                    dw: damage_w,
-                                    dh: damage_h,
-                                    stride,
-                                },
-                                &shm_scratch,
-                            );
-                        }
+                        let rect = BlitRect {
+                            buf_w: buf_width,
+                            buf_h: buf_height,
+                            dx: damage_x,
+                            dy: damage_y,
+                            dw: damage_w,
+                            dh: damage_h,
+                            stride,
+                        };
+                        // Coalesce multi-strip IVSHMEM frames into a single app_server Flush()
+                        // whenever the next queued message in our read buffer is another
+                        // WindowFrameShm strip for the same window.
+                        let flush = !has_queued_shm_for_window(reader.buffer(), window_id);
+                        let _ = shm.with_raw_range(shm_offset as usize, len, |ptr, n| {
+                            // SAFETY: `with_raw_range` bounds-checked `[shm_offset..shm_offset+len]`
+                            // against the mapped IVSHMEM area, and `shm` remains locked for the
+                            // duration of the blit so the area cannot be unmapped concurrently.
+                            unsafe {
+                                self.backend.blit_window_raw(window_id, rect, ptr, n, flush);
+                            }
+                        });
                     }
                     self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
                 }
@@ -1374,6 +1382,19 @@ mod tests {
         drop(client);
         session.stop();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_has_queued_shm_for_window_lookahead() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&41u32.to_le_bytes());
+        buf.push(rsl_proto::gui::TAG_GUI_WINDOW_FRAME_SHM);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        assert!(has_queued_shm_for_window(&buf, 7));
+        assert!(!has_queued_shm_for_window(&buf, 8));
+        assert!(!has_queued_shm_for_window(&buf[..8], 7));
+        buf[4] = rsl_proto::gui::TAG_GUI_WINDOW_TITLE;
+        assert!(!has_queued_shm_for_window(&buf, 7));
     }
 
     #[test]
