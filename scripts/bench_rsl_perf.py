@@ -802,8 +802,9 @@ def compare_screenshots(
         return {"pass": False, "reason": f"size mismatch: golden={g.size} actual={a.size}"}
 
     w, h = g.size
-    # Crop to the inner Chrome page viewport (exclude top Chrome tab/URL bar ~115px)
-    box = (8, 115, max(9, w - 8), max(116, h - 8))
+    # Crop to the inner Chrome page viewport (exclude Chrome tab/URL bar: ~115px at 1x, ~175px at 2x Retina)
+    top_crop = 175 if h > 1200 else 115
+    box = (8, top_crop, max(9, w - 8), max(top_crop + 1, h - 8))
     gc = g.crop(box)
     ac = a.crop(box)
 
