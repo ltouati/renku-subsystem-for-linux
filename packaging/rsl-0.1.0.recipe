@@ -18,12 +18,12 @@ PROVIDES="
 	rsl = $portVersion
 	cmd:rsl = $portVersion
 	cmd:rsld = $portVersion
-	cmd:vmm_cli = $portVersion
 	cmd:rsl_gui = $portVersion
 	"
 
 REQUIRES="
 	haiku
+	renku_virtualization
 	cmd:curl
 	"
 
@@ -40,14 +40,13 @@ BUILD_PREREQUIRES="
 
 BUILD()
 {
-	cargo build --release --bin vmm-cli --bin rsld --bin rsl --bin rsl-gui
+	cargo build --release --bin rsld --bin rsl --bin rsl-gui
 	xres -o target/release/rsl-gui target/release/rsl_icon.rsrc
 }
 
 INSTALL()
 {
 	mkdir -p "$binDir" "$dataDir/rsl" "$dataDir/user_launch"
-	cp target/release/vmm-cli "$binDir/vmm-cli"
 	cp target/release/rsld "$binDir/rsld"
 	cp target/release/rsl "$binDir/rsl"
 	cp target/release/rsl-gui "$binDir/rsl-gui"

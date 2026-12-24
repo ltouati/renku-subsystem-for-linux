@@ -9,7 +9,7 @@ description = "Renku Subsystem for Linux daemon (rsld) and CLI client (rsl)"
 anyhow = "1.0.100"
 clap = { version = "4.5", features = ["derive"] }
 rsl-proto = { path = "../rsl-proto" }
-qcow2 = { path = "../qcow2" }
+qcow2 = { git = "https://github.com/ltouati/renku-virtualization" }
 libc = "1.0.0-alpha.1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.0.2-alpha"

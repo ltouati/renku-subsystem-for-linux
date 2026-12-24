@@ -1,14 +1,9 @@
 [workspace]
 members = [
-    "qcow2",
-    "vmm",
-    "vmm-cli",
-    "vmm-bench",
-    "linux-loader",
     "rsl-proto",
     "rsl-agent",
     "rsl-vaapi",
     "rsl-gui",
-    "rsl"
+    "rsl",
 ]
 resolver = "2"

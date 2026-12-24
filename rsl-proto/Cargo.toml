@@ -6,3 +6,4 @@ license = "MIT"
 description = "Wire protocol, binary framing, and RenkuOS<->Linux path mapping for RSL (Renku Subsystem for Linux)"
 
 [dependencies]
+renku-shm = { git = "https://github.com/ltouati/renku-virtualization" }

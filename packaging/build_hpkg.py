@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Build an installable RenkuOS `.hpkg` bundle (`rsl-<version>-1-x86_64.hpkg`).
 
-Stages cross-compiled host binaries (`vmm-cli`, `rsld`, `rsl`, `rsl-gui`, `rsl-tray`),
-guest assets (`rsl-agent`, `rsl-bootstrap.cpio.gz`, slim `vmlinux-6.6.14`), and the
+Stages cross-compiled host binaries (`rsld`, `rsl`, `rsl-gui`, `rsl-tray`),
+guest assets (`rsl-agent`, `rsl-bootstrap.cpio.gz`, slim `vmlinux-7.3.9`), and the
 user-session `launch_daemon` job (`data/user_launch/rsl`), then invokes the `package create` tool.
+`vmm-cli` is provided by the `renku_virtualization` package dependency.
 """
 
 import argparse
@@ -43,11 +44,11 @@ provides {{
 \trsl = {version}
 \tcmd:rsl = {version}
 \tcmd:rsld = {version}
-\tcmd:vmm_cli = {version}
 \tcmd:rsl_gui = {version}
 }}
 requires {{
 \thaiku >= r1~beta5
+\trenku_virtualization
 \tcmd:curl
 }}
 """
@@ -155,7 +156,6 @@ def main() -> None:
             tray_bin = candidates[0]
 
     required_bins = {
-        "bin/vmm-cli": renku_rel / "vmm-cli",
         "bin/rsld": renku_rel / "rsld",
         "bin/rsl": renku_rel / "rsl",
         "bin/rsl-gui": renku_rel / "rsl-gui",
