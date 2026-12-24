@@ -725,7 +725,12 @@ impl SharedHostBridge {
             if src_x == 0 && src_stride == row_bytes {
                 let src_off = ((src_y + y_off) as usize) * src_stride;
                 if src_off + needed <= src_pixels.len() {
-                    dst[..needed].copy_from_slice(&src_pixels[src_off..src_off + needed]);
+                    unsafe {
+                        rsl_proto::copy_shared_to_wc(
+                            src_pixels.as_ptr().add(src_off),
+                            &mut dst[..needed],
+                        );
+                    }
                 }
             } else {
                 for row in 0..(strip_h as usize) {
@@ -733,8 +738,12 @@ impl SharedHostBridge {
                         ((src_y + y_off) as usize + row) * src_stride + (src_x as usize) * 4;
                     let dst_off = row * row_bytes;
                     if src_off + row_bytes <= src_pixels.len() {
-                        dst[dst_off..dst_off + row_bytes]
-                            .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
+                        unsafe {
+                            rsl_proto::copy_shared_to_wc(
+                                src_pixels.as_ptr().add(src_off),
+                                &mut dst[dst_off..dst_off + row_bytes],
+                            );
+                        }
                     }
                 }
             }
@@ -828,7 +837,7 @@ impl SharedHostBridge {
             if src_x == 0 && src_stride == row_bytes {
                 let src_off = pool_offset
                     .checked_add(((src_y + y_off) as usize).checked_mul(src_stride)?)?;
-                if !pool.read_at(src_off, &mut dst[..needed]) {
+                if !pool.read_at_wc(src_off, &mut dst[..needed]) {
                     return None;
                 }
             } else {
@@ -837,7 +846,7 @@ impl SharedHostBridge {
                         .checked_add(((src_y + y_off) as usize + row).checked_mul(src_stride)?)?
                         .checked_add((src_x as usize).checked_mul(4)?)?;
                     let dst_off = row * row_bytes;
-                    if !pool.read_at(src_off, &mut dst[dst_off..dst_off + row_bytes]) {
+                    if !pool.read_at_wc(src_off, &mut dst[dst_off..dst_off + row_bytes]) {
                         return None;
                     }
                 }
@@ -1392,6 +1401,14 @@ impl ShmPool {
     }
 
     fn read_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        self.read_at_impl(offset, dst, false)
+    }
+
+    fn read_at_wc(&self, offset: usize, dst: &mut [u8]) -> bool {
+        self.read_at_impl(offset, dst, true)
+    }
+
+    fn read_at_impl(&self, offset: usize, dst: &mut [u8], to_wc: bool) -> bool {
         let Some(end) = offset.checked_add(dst.len()) else {
             return false;
         };
@@ -1399,7 +1416,13 @@ impl ShmPool {
             return false;
         }
         if !self.ptr.is_null() {
-            unsafe { rsl_proto::copy_shared_relaxed(self.ptr.add(offset), dst) };
+            unsafe {
+                if to_wc {
+                    rsl_proto::copy_shared_to_wc(self.ptr.add(offset), dst);
+                } else {
+                    rsl_proto::copy_shared_relaxed(self.ptr.add(offset), dst);
+                }
+            }
             return true;
         }
         let mut done = 0usize;
@@ -2604,6 +2627,7 @@ struct WaylandClient {
     host_events: Arc<ClientEventQueue>,
     start_time: Instant,
     serial: u32,
+    composite_scratch: Vec<u8>,
     objects: HashMap<u32, ObjKind>,
     pools: HashMap<u32, Rc<RefCell<ShmPool>>>,
     buffers: HashMap<u32, BufferInfo>,
@@ -2698,6 +2722,7 @@ impl WaylandClient {
             host_events,
             start_time: Instant::now(),
             serial: 1,
+            composite_scratch: Vec::new(),
             objects,
             pools: HashMap::new(),
             buffers: HashMap::new(),
@@ -5073,12 +5098,64 @@ impl WaylandClient {
             return Ok(0);
         }
 
-        // Composite ONLY the dirty rectangle `(dx, dy, dw, dh)` into a minimal region buffer.
-        let region_stride = (dw as usize) * 4;
-        let mut region = vec![0u8; region_stride * (dh as usize)];
-        for px in region.as_chunks_mut::<4>().0 {
-            *px = [0xFF, 0xFF, 0xFF, 0xFF];
+        // Fast zero-allocation partial-damage path: empty root (`<= 1x1`) + single opaque
+        // (`XRGB8888`) subsurface covering the entire output rect (common Chromium Wayland layout).
+        if !has_popup_frames {
+            let root_has_real_frame = self
+                .surfaces
+                .get(&root_surf_id)
+                .and_then(|s| s.last_frame.as_ref())
+                .is_some_and(|f| f.width > 1 || f.height > 1);
+            if !root_has_real_frame {
+                let mut sole_sub: Option<(u32, i32, i32)> = None;
+                let mut multiple_subs = false;
+                for &(sid, ox, oy) in &sub_layers {
+                    if self
+                        .surfaces
+                        .get(&sid)
+                        .and_then(|s| s.last_frame.as_ref())
+                        .is_some()
+                    {
+                        if sole_sub.is_some() {
+                            multiple_subs = true;
+                            break;
+                        }
+                        sole_sub = Some((sid, ox, oy));
+                    }
+                }
+                if !multiple_subs
+                    && let Some((sid, ox, oy)) = sole_sub
+                    && let Some(frame) = self
+                        .surfaces
+                        .get(&sid)
+                        .and_then(|s| s.last_frame.as_ref())
+                    && frame.format == WL_SHM_FORMAT_XRGB8888
+                    && ox <= crop_x
+                    && oy <= crop_y
+                    && (crop_x - ox) as u32 + out_w <= frame.width
+                    && (crop_y - oy) as u32 + out_h <= frame.height
+                {
+                    let src_x = ((crop_x - ox) as u32).saturating_add(dx);
+                    let src_y = ((crop_y - oy) as u32).saturating_add(dy);
+                    let strips = self.send_frame_strips(
+                        wid,
+                        (out_w, out_h),
+                        (dx, dy, dw, dh),
+                        (src_x, src_y),
+                        &frame.pixels,
+                        (frame.width as usize) * 4,
+                    );
+                    return Ok(strips);
+                }
+            }
         }
+
+        // Composite ONLY the dirty rectangle `(dx, dy, dw, dh)` into a reusable scratch buffer.
+        let region_stride = (dw as usize) * 4;
+        let region_len = region_stride * (dh as usize);
+        let mut region = std::mem::take(&mut self.composite_scratch);
+        region.resize(region_len, 0xFF);
+        region[..region_len].fill(0xFF);
 
         let dx_i = dx as i32;
         let dy_i = dy as i32;
@@ -5136,6 +5213,7 @@ impl WaylandClient {
             &region,
             region_stride,
         );
+        self.composite_scratch = region;
         Ok(strips)
     }
 
@@ -6370,23 +6448,53 @@ fn blit_frame_into_canvas(
         if !blend_alpha {
             d_slice.copy_from_slice(s_slice);
         } else {
-            for (sp, dp) in s_slice
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(d_slice.as_chunks_mut::<4>().0.iter_mut())
-            {
+            let s_px = s_slice.as_chunks::<4>().0;
+            let d_px = d_slice.as_chunks_mut::<4>().0;
+            let mut i = 0usize;
+            while i + 8 <= s_px.len() {
+                let all_opaque = (s_px[i][3]
+                    & s_px[i + 1][3]
+                    & s_px[i + 2][3]
+                    & s_px[i + 3][3]
+                    & s_px[i + 4][3]
+                    & s_px[i + 5][3]
+                    & s_px[i + 6][3]
+                    & s_px[i + 7][3])
+                    == 0xFF;
+                if all_opaque {
+                    d_px[i..i + 8].copy_from_slice(&s_px[i..i + 8]);
+                } else {
+                    for k in i..i + 8 {
+                        let sp = s_px[k];
+                        let a = u16::from(sp[3]);
+                        if a == 255 {
+                            d_px[k] = sp;
+                        } else if a > 0 {
+                            let dp = &mut d_px[k];
+                            let inv = 255 - a;
+                            dp[0] = sp[0].saturating_add(((u16::from(dp[0]) * inv) / 255) as u8);
+                            dp[1] = sp[1].saturating_add(((u16::from(dp[1]) * inv) / 255) as u8);
+                            dp[2] = sp[2].saturating_add(((u16::from(dp[2]) * inv) / 255) as u8);
+                            dp[3] = 0xFF;
+                        }
+                    }
+                }
+                i += 8;
+            }
+            while i < s_px.len() {
+                let sp = s_px[i];
                 let a = u16::from(sp[3]);
                 if a == 255 {
-                    *dp = *sp;
+                    d_px[i] = sp;
                 } else if a > 0 {
-                    // Wayland ARGB8888 is premultiplied: out = src + dst * (1 - a).
+                    let dp = &mut d_px[i];
                     let inv = 255 - a;
                     dp[0] = sp[0].saturating_add(((u16::from(dp[0]) * inv) / 255) as u8);
                     dp[1] = sp[1].saturating_add(((u16::from(dp[1]) * inv) / 255) as u8);
                     dp[2] = sp[2].saturating_add(((u16::from(dp[2]) * inv) / 255) as u8);
                     dp[3] = 0xFF;
                 }
+                i += 1;
             }
         }
     }
@@ -6595,6 +6703,59 @@ mod tests {
             compute_clipped_damage(100, 50, &[(200, 200, 10, 10)]),
             (0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn test_blit_frame_into_canvas_opaque_and_mixed_alpha() {
+        // 19 pixels wide exercises: 1st 8-px all-opaque chunk, 2nd 8-px mixed-alpha chunk,
+        // and 3-px tail (opaque, transparent, semi-transparent).
+        let w = 19u32;
+        let h = 2u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let a = match x {
+                    0..=7 | 16 => 0xFF,
+                    9 | 17 => 0x00,
+                    10 | 18 => 0x80,
+                    _ => 0xFF,
+                };
+                pixels[off] = (x * 11) as u8;
+                pixels[off + 1] = (y * 50 + x * 5) as u8;
+                pixels[off + 2] = 0x40;
+                pixels[off + 3] = a;
+            }
+        }
+        let frame = SurfaceFrame {
+            width: w,
+            height: h,
+            format: WL_SHM_FORMAT_ARGB8888,
+            pixels: pixels.clone(),
+        };
+        let mut canvas = vec![0xCCu8; (w * h * 4) as usize];
+        blit_frame_into_canvas(&mut canvas, w, h, &frame, 0, 0, true);
+
+        // Verify bit-for-bit against scalar premultiplied alpha reference.
+        let mut expected = vec![0xCCu8; (w * h * 4) as usize];
+        for (sp, dp) in pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = u16::from(sp[3]);
+            if a == 255 {
+                *dp = *sp;
+            } else if a > 0 {
+                let inv = 255 - a;
+                dp[0] = sp[0].saturating_add(((u16::from(dp[0]) * inv) / 255) as u8);
+                dp[1] = sp[1].saturating_add(((u16::from(dp[1]) * inv) / 255) as u8);
+                dp[2] = sp[2].saturating_add(((u16::from(dp[2]) * inv) / 255) as u8);
+                dp[3] = 0xFF;
+            }
+        }
+        assert_eq!(canvas, expected);
     }
 
     #[test]
