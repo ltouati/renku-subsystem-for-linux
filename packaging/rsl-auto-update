@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Auto-update RenkuOS RSL and Renku Venus .hpkg packages from GitHub Releases.
+# Auto-update RenkuOS Virtualization Kit, RSL, and Renku Venus .hpkg packages from GitHub Releases.
 #
 # Dependencies: bash, curl, sha256sum, pkgman, grep, sed, awk (all built into RenkuOS).
 # Install on RenkuOS:
@@ -10,6 +10,7 @@
 
 set -euo pipefail
 
+VIRT_REPO="${VIRT_REPO:-ltouati/renku-virtualization}"
 RSL_REPO="${RSL_REPO:-ltouati/renku-subsystem-for-linux}"
 VENUS_REPO="${VENUS_REPO:-ltouati/renku-venus}"
 STATE_DIR="${RSL_UPDATE_STATE_DIR:-/boot/home/config/settings/rsl}"
@@ -19,6 +20,7 @@ LOCK_DIR="${STATE_DIR}/auto-update.lock"
 
 CHECK_ONLY=0
 FORCE=0
+DO_VIRT=1
 DO_RSL=1
 DO_VENUS=1
 VENUS_VENDORS_OVERRIDE=""
@@ -29,14 +31,16 @@ usage() {
     cat <<'EOF'
 Usage: rsl-auto-update [options]
 
-Checks GitHub Releases for ltouati/renku-subsystem-for-linux (rsl) and
-ltouati/renku-venus (renku_venus_guest*), verifies SHA-256 checksums, and
-installs updates atomically via `pkgman install -y`.
+Checks GitHub Releases for ltouati/renku-virtualization (renku_virtualization),
+ltouati/renku-subsystem-for-linux (rsl), and ltouati/renku-venus
+(renku_venus_guest*), verifies SHA-256 checksums, and installs updates
+atomically via `pkgman install -y`.
 
 Options:
   --check                  Check for updates without downloading or installing
   --force                  Install latest release even if tag matches recorded state
-  --rsl-only               Only update RSL (renku-subsystem-for-linux)
+  --virt-only              Only update Renku Virtualization Kit (renku_virtualization)
+  --rsl-only               Only update Renku Virtualization Kit + RSL
   --venus-only             Only update Renku Venus guest packages
   --venus-vendors "<list>" Override auto-detected Venus vendors (e.g. "intel" or "nvidia amd")
   --daemon [seconds]       Run continuously every N seconds (default: 1800)
@@ -49,8 +53,9 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --check) CHECK_ONLY=1 ;;
         --force) FORCE=1 ;;
-        --rsl-only) DO_RSL=1; DO_VENUS=0 ;;
-        --venus-only) DO_RSL=0; DO_VENUS=1 ;;
+        --virt-only) DO_VIRT=1; DO_RSL=0; DO_VENUS=0 ;;
+        --rsl-only) DO_VIRT=1; DO_RSL=1; DO_VENUS=0 ;;
+        --venus-only) DO_VIRT=0; DO_RSL=0; DO_VENUS=1 ;;
         --venus-vendors)
             shift
             VENUS_VENDORS_OVERRIDE="${1:?--venus-vendors requires an argument}"
@@ -194,6 +199,16 @@ verify_sha256_file() {
     return 0
 }
 
+installed_virt_version() {
+    local f
+    for f in "${PKG_DIR}"/renku_virtualization-[0-9]*-x86_64.hpkg; do
+        [ -e "$f" ] || continue
+        basename "$f" | sed -n 's/^renku_virtualization-\([0-9][0-9.]*\)-.*$/\1/p'
+        return 0
+    done
+    return 0
+}
+
 installed_rsl_version() {
     local f
     for f in "${PKG_DIR}"/rsl-[0-9]*-x86_64.hpkg; do
@@ -231,6 +246,52 @@ detect_venus_packages() {
     if [ ${#pkgs[@]} -gt 0 ]; then
         printf '%s\n' "${pkgs[@]}" | sort -u
     fi
+}
+
+update_virt() {
+    local state_file="${STATE_DIR}/auto-update-virt.tag"
+    local recorded_tag=""
+    [ -f "$state_file" ] && recorded_tag="$(cat "$state_file" 2>/dev/null || true)"
+
+    local latest_tag
+    if ! latest_tag="$(fetch_latest_tag "$VIRT_REPO")"; then
+        log "WARN: could not fetch latest Virtualization Kit release from ${VIRT_REPO}"
+        return 1
+    fi
+    local ver="${latest_tag#v}"
+    local installed_ver
+    installed_ver="$(installed_virt_version)"
+
+    if [ "$FORCE" -eq 0 ] && [ -n "$installed_ver" ] && { [ "$recorded_tag" = "$latest_tag" ] || [ "$installed_ver" = "$ver" ]; }; then
+        log "Renku Virtualization Kit is up to date (${latest_tag}, installed=${installed_ver})."
+        return 0
+    fi
+
+    log "Renku Virtualization Kit update available: installed=${installed_ver:-none} recorded=${recorded_tag:-none} -> latest=${latest_tag}"
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        return 0
+    fi
+
+    local hpkg="renku_virtualization-${ver}-1-x86_64.hpkg"
+    local base_url="https://github.com/${VIRT_REPO}/releases/download/${latest_tag}"
+    local tmp
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/virt-update.XXXXXX")"
+    CURRENT_TMP="$tmp"
+
+    log "Downloading ${hpkg}..."
+    curl_https -o "${tmp}/${hpkg}" "${base_url}/${hpkg}"
+    curl_https -o "${tmp}/${hpkg}.sha256" "${base_url}/${hpkg}.sha256"
+    verify_sha256_file "${tmp}/${hpkg}.sha256" "$hpkg" "$tmp"
+
+    log "Installing ${hpkg} via pkgman..."
+    pkgman install -y "${tmp}/${hpkg}"
+    printf '%s\n' "$latest_tag" > "$state_file"
+    rm -rf "$tmp"
+    CURRENT_TMP=""
+
+    log "Renku Virtualization Kit updated to ${latest_tag}."
+    notify_user "Updated Renku Virtualization Kit to ${latest_tag}"
+    return 0
 }
 
 update_rsl() {
@@ -425,6 +486,9 @@ run_once() {
     fi
 
     local rc=0
+    if [ "$DO_VIRT" -eq 1 ]; then
+        update_virt || rc=1
+    fi
     if [ "$DO_RSL" -eq 1 ]; then
         update_rsl || rc=1
     fi
