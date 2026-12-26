@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rsl_proto::{VmConfigSnapshot, WinSize};
+use rsl_proto::{DEFAULT_IDLE_STOP_TIMEOUT_SECS, IdlePolicy, VmConfigSnapshot, WinSize};
 
 pub use client::{
     client_exec_buffered, client_exec_stdio, client_exec_to_writer, client_list_routes,
@@ -82,6 +82,14 @@ pub trait RunningVm: Send {
     }
 }
 
+/// Idle settings returned when switching to another registered distro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistroIdleConfig {
+    pub idle_timeout_secs: u64,
+    pub idle_policy: IdlePolicy,
+    pub idle_stop_timeout_secs: u64,
+}
+
 /// Strategy for launching the Linux VM on demand (real `vmm-cli` or in-process mock in tests).
 pub trait VmLauncher: Send + Sync + 'static {
     fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>>;
@@ -94,7 +102,7 @@ pub trait VmLauncher: Send + Sync + 'static {
     fn validate_distro(&self, _name: &str) -> anyhow::Result<()> {
         anyhow::bail!("multi-distro switching is not configured on this launcher")
     }
-    fn switch_distro(&self, _name: &str) -> anyhow::Result<u64> {
+    fn switch_distro(&self, _name: &str) -> anyhow::Result<DistroIdleConfig> {
         anyhow::bail!("multi-distro switching is not configured on this launcher")
     }
     fn start_persistent_gui(&self, _daemon_socket: &Path) -> anyhow::Result<()> {
@@ -111,7 +119,21 @@ pub trait VmLauncher: Send + Sync + 'static {
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub idle_timeout: Option<Duration>,
+    pub idle_policy: IdlePolicy,
+    pub idle_stop_timeout: Option<Duration>,
     pub boot_timeout: Duration,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
+            idle_timeout: Some(Duration::from_secs(60)),
+            idle_policy: IdlePolicy::PauseThenStop,
+            idle_stop_timeout: Some(Duration::from_secs(DEFAULT_IDLE_STOP_TIMEOUT_SECS)),
+            boot_timeout: Duration::from_secs(20),
+        }
+    }
 }
 
 pub struct ExecRequest {
@@ -195,6 +217,7 @@ mod tests {
                 socket_path: sock.clone(),
                 idle_timeout: None,
                 boot_timeout: Duration::from_secs(5),
+                ..DaemonConfig::default()
             },
             Arc::new(MockLauncher {
                 launches: Arc::clone(&launches),
@@ -278,6 +301,8 @@ mod tests {
             DaemonConfig {
                 socket_path: sock.clone(),
                 idle_timeout: Some(Duration::from_millis(200)),
+                idle_policy: IdlePolicy::Stop,
+                idle_stop_timeout: None,
                 boot_timeout: Duration::from_secs(5),
             },
             Arc::new(MockLauncher {
@@ -328,6 +353,7 @@ mod tests {
                 socket_path: sock.clone(),
                 idle_timeout: None,
                 boot_timeout: Duration::from_secs(5),
+                ..DaemonConfig::default()
             },
             Arc::new(MockLauncher {
                 launches: Arc::clone(&launches),
@@ -341,6 +367,7 @@ mod tests {
                 socket_path: sock.clone(),
                 idle_timeout: None,
                 boot_timeout: Duration::from_secs(5),
+                ..DaemonConfig::default()
             },
             Arc::new(MockLauncher { launches }),
         );
@@ -428,6 +455,7 @@ mod tests {
                 socket_path: sock.clone(),
                 idle_timeout: None,
                 boot_timeout: Duration::from_secs(5),
+                ..DaemonConfig::default()
             },
             Arc::new(WatchingLauncher {
                 sink: Arc::clone(&sink),
@@ -580,6 +608,7 @@ mod tests {
                 socket_path: sock.clone(),
                 idle_timeout: None,
                 boot_timeout: Duration::from_secs(5),
+                ..DaemonConfig::default()
             },
             Arc::new(VsockLauncher {
                 vm: std::sync::Mutex::new(Some(VsockMockVm {
@@ -709,6 +738,7 @@ mod tests {
                 socket_path: sock.clone(),
                 idle_timeout: Some(Duration::from_secs(60)),
                 boot_timeout: Duration::from_secs(5),
+                ..DaemonConfig::default()
             },
             Arc::new(ControllableLauncher {
                 launches: Arc::clone(&launches),
@@ -823,6 +853,7 @@ mod tests {
                 socket_path: sock.clone(),
                 idle_timeout: None,
                 boot_timeout: Duration::from_secs(5),
+                ..DaemonConfig::default()
             },
             Arc::new(MockLauncher {
                 launches: Arc::clone(&launches),
@@ -856,5 +887,202 @@ mod tests {
                 "Linux VM Stopped",
             ]
         );
+    }
+
+    struct PausableVm {
+        inner: MockRunningVm,
+        paused_flag: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl RunningVm for PausableVm {
+        fn agent_addr(&self) -> SocketAddr {
+            self.inner.agent_addr()
+        }
+        fn is_alive(&mut self) -> bool {
+            self.inner.is_alive()
+        }
+        fn wait_exit(&mut self, timeout: Duration) {
+            self.inner.wait_exit(timeout);
+        }
+        fn kill(&mut self) {
+            self.paused_flag.store(false, Ordering::SeqCst);
+            self.inner.kill();
+        }
+        fn pause(&mut self) -> anyhow::Result<()> {
+            self.paused_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn resume(&mut self) -> anyhow::Result<()> {
+            self.paused_flag.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct PausableLauncher {
+        launches: Arc<AtomicUsize>,
+        paused_flag: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl VmLauncher for PausableLauncher {
+        fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            self.paused_flag.store(false, Ordering::SeqCst);
+            let srv = AgentServer::bind("127.0.0.1:0")?;
+            let addr = srv.local_addr();
+            let shutdown = srv.shutdown_handle();
+            let join = thread::spawn(move || {
+                let _ = srv.run_until_stopped();
+            });
+            Ok(Box::new(PausableVm {
+                inner: MockRunningVm {
+                    addr,
+                    shutdown,
+                    join: Some(join),
+                },
+                paused_flag: Arc::clone(&self.paused_flag),
+            }))
+        }
+    }
+
+    #[test]
+    fn test_daemon_idle_auto_pause_then_stop() {
+        use rsl_proto::{VmControlAction, VmRunState};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("rsld-pause-stop.sock");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let daemon = RslDaemon::start(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: Some(Duration::from_millis(150)),
+                idle_policy: IdlePolicy::PauseThenStop,
+                idle_stop_timeout: Some(Duration::from_millis(300)),
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(PausableLauncher {
+                launches: Arc::clone(&launches),
+                paused_flag: Arc::clone(&paused_flag),
+            }),
+        )
+        .unwrap();
+
+        // 1) Run a command -> VM boots (launches == 1)
+        let (code, _, _) = client_exec_buffered(
+            &sock,
+            ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                env: vec![],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+            b"",
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 2) Wait past idle_timeout (150ms), before idle_stop_timeout (150 + 300ms) -> Auto-Paused
+        thread::sleep(Duration::from_millis(230));
+        let st = client_vm_control(&sock, VmControlAction::Status).unwrap();
+        assert_eq!(st.state, VmRunState::Paused);
+        assert!(paused_flag.load(Ordering::SeqCst));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 3) Run another command while auto-paused -> instant resume, NO reboot (launches still 1!)
+        let (code2, _, _) = client_exec_buffered(
+            &sock,
+            ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo resumed".into()],
+                env: vec![],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+            b"",
+        )
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert!(!paused_flag.load(Ordering::SeqCst));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 4) Wait past both idle_timeout (150ms) and idle_stop_timeout (300ms) -> Auto-Stopped
+        thread::sleep(Duration::from_millis(650));
+        let st = client_vm_control(&sock, VmControlAction::Status).unwrap();
+        assert_eq!(st.state, VmRunState::Stopped);
+
+        daemon.stop();
+    }
+
+    #[test]
+    fn test_daemon_idle_policy_pause_never_stops_and_manual_pause_preserved() {
+        use rsl_proto::{VmControlAction, VmRunState};
+        use std::sync::atomic::AtomicBool;
+
+        // Case A: IdlePolicy::Pause never stops even when idle_stop_timeout is short.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("rsld-pause-only.sock");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let daemon = RslDaemon::start(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: Some(Duration::from_millis(100)),
+                idle_policy: IdlePolicy::Pause,
+                idle_stop_timeout: Some(Duration::from_millis(100)),
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(PausableLauncher {
+                launches: Arc::clone(&launches),
+                paused_flag: Arc::clone(&paused_flag),
+            }),
+        )
+        .unwrap();
+
+        let (code, _, _) = client_exec_buffered(
+            &sock,
+            ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],
+                env: vec![],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+            b"",
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+
+        thread::sleep(Duration::from_millis(350));
+        let st = client_vm_control(&sock, VmControlAction::Status).unwrap();
+        assert_eq!(st.state, VmRunState::Paused);
+        assert!(paused_flag.load(Ordering::SeqCst));
+        daemon.stop();
+
+        // Case B: Manual pause under PauseThenStop is NOT auto-stopped.
+        let sock2 = dir.path().join("rsld-manual-pause.sock");
+        let launches2 = Arc::new(AtomicUsize::new(0));
+        let paused_flag2 = Arc::new(AtomicBool::new(false));
+        let daemon2 = RslDaemon::start(
+            DaemonConfig {
+                socket_path: sock2.clone(),
+                idle_timeout: Some(Duration::from_millis(100)),
+                idle_policy: IdlePolicy::PauseThenStop,
+                idle_stop_timeout: Some(Duration::from_millis(150)),
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(PausableLauncher {
+                launches: Arc::clone(&launches2),
+                paused_flag: Arc::clone(&paused_flag2),
+            }),
+        )
+        .unwrap();
+
+        let _ = client_vm_control(&sock2, VmControlAction::Start).unwrap();
+        let st = client_vm_control(&sock2, VmControlAction::Pause).unwrap();
+        assert_eq!(st.state, VmRunState::Paused);
+        thread::sleep(Duration::from_millis(350));
+        let st = client_vm_control(&sock2, VmControlAction::Status).unwrap();
+        assert_eq!(st.state, VmRunState::Paused);
+        daemon2.stop();
     }
 }

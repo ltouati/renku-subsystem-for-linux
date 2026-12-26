@@ -13,7 +13,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rsl_proto::{
-    Frame, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState, read_frame, write_frame,
+    Frame, IdlePolicy, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState, read_frame,
+    write_frame,
 };
 
 use crate::notify::{NotificationSink, NotifyLevel};
@@ -93,11 +94,20 @@ struct ActiveVm {
     agent_connected: Arc<AtomicBool>,
     reader_join: Option<JoinHandle<()>>,
     paused: bool,
+    /// Set when the VM was auto-paused by the idle policy (as opposed to manual `rsl --pause`).
+    auto_paused_since: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IdleConfig {
+    timeout: Option<Duration>,
+    policy: IdlePolicy,
+    stop_timeout: Option<Duration>,
 }
 
 struct DaemonInner {
     cfg: DaemonConfig,
-    idle_timeout: Mutex<Option<Duration>>,
+    idle_cfg: Mutex<IdleConfig>,
     launcher: Arc<dyn VmLauncher>,
     vm_state: Mutex<Option<ActiveVm>>,
     router: SessionRouter,
@@ -181,6 +191,7 @@ impl DaemonInner {
                 if active.paused {
                     active.vm.resume()?;
                     active.paused = false;
+                    active.auto_paused_since = None;
                 }
                 if active.agent_connected.load(Ordering::Acquire) {
                     return Ok(Arc::clone(&active.agent_writer));
@@ -257,6 +268,7 @@ impl DaemonInner {
             agent_connected,
             reader_join: Some(reader_join),
             paused: false,
+            auto_paused_since: None,
         });
         drop(guard);
         self.mark_activity();
@@ -279,8 +291,12 @@ impl DaemonInner {
         Ok(agent_writer)
     }
 
-    fn current_idle_timeout(&self) -> Option<Duration> {
-        self.idle_timeout.lock().ok().and_then(|g| *g)
+    fn current_idle_config(&self) -> IdleConfig {
+        self.idle_cfg.lock().map(|g| *g).unwrap_or(IdleConfig {
+            timeout: None,
+            policy: IdlePolicy::PauseThenStop,
+            stop_timeout: None,
+        })
     }
 
     fn vm_status_frame(&self, ok: bool, message: impl Into<String>) -> Frame {
@@ -314,9 +330,10 @@ impl DaemonInner {
             .map(|r| r.len() as u32)
             .unwrap_or(0);
         let mut config = self.launcher.config_snapshot();
-        config.idle_timeout_secs = self
-            .current_idle_timeout()
-            .map_or(0, |d| d.as_secs());
+        let ic = self.current_idle_config();
+        config.idle_timeout_secs = ic.timeout.map_or(0, |d| d.as_secs());
+        config.idle_policy = ic.policy;
+        config.idle_stop_timeout_secs = ic.stop_timeout.map_or(0, |d| d.as_secs());
         let message = message.into();
         let msg_str = if message.is_empty() && state == VmRunState::Running {
             if let Ok(g) = self.resource_stats.lock()
@@ -371,7 +388,34 @@ impl DaemonInner {
             active.vm.pause()?;
             active.paused = true;
         }
+        // Manual pause must not be auto-stopped by the idle policy.
+        active.auto_paused_since = None;
         Ok(())
+    }
+
+    fn auto_pause_vm(&self) -> bool {
+        let Ok(mut guard) = self.vm_state.lock() else {
+            return false;
+        };
+        // Re-check session activity under `vm_state` (strict lock order: vm_state -> router -> idle_since)
+        // so an in-flight `OpenSession` cannot race with auto-pause and hang on a SIGSTOP'd VM.
+        let still_idle = self.router.lock().is_ok_and(|r| r.is_empty())
+            && self.idle_since.lock().is_ok_and(|i| i.is_some());
+        if !still_idle {
+            return false;
+        }
+        let Some(active) = guard.as_mut() else {
+            return false;
+        };
+        if !active.vm.is_alive() || active.paused {
+            return false;
+        }
+        if active.vm.pause().is_err() {
+            return false;
+        }
+        active.paused = true;
+        active.auto_paused_since = Some(Instant::now());
+        true
     }
 
     fn resume_vm(&self) -> anyhow::Result<()> {
@@ -388,6 +432,7 @@ impl DaemonInner {
         if active.paused {
             active.vm.resume()?;
             active.paused = false;
+            active.auto_paused_since = None;
             self.mark_activity();
         }
         Ok(())
@@ -481,12 +526,12 @@ impl DaemonInner {
         if let Err(e) = self.launcher.update_config(cfg) {
             return self.vm_status_frame(false, e.to_string());
         }
-        if let Ok(mut it) = self.idle_timeout.lock() {
-            *it = if cfg.idle_timeout_secs == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(cfg.idle_timeout_secs))
-            };
+        if let Ok(mut ic) = self.idle_cfg.lock() {
+            ic.timeout = (cfg.idle_timeout_secs > 0)
+                .then(|| Duration::from_secs(cfg.idle_timeout_secs));
+            ic.policy = cfg.idle_policy;
+            ic.stop_timeout = (cfg.idle_stop_timeout_secs > 0)
+                .then(|| Duration::from_secs(cfg.idle_stop_timeout_secs));
         }
         self.wake();
 
@@ -551,12 +596,12 @@ impl DaemonInner {
             Ok(idle) => idle,
             Err(e) => return self.vm_status_frame(false, e.to_string()),
         };
-        if let Ok(mut it) = self.idle_timeout.lock() {
-            *it = if new_idle == 0 {
-                None
-            } else {
-                Some(Duration::from_secs(new_idle))
-            };
+        if let Ok(mut ic) = self.idle_cfg.lock() {
+            ic.timeout = (new_idle.idle_timeout_secs > 0)
+                .then(|| Duration::from_secs(new_idle.idle_timeout_secs));
+            ic.policy = new_idle.idle_policy;
+            ic.stop_timeout = (new_idle.idle_stop_timeout_secs > 0)
+                .then(|| Duration::from_secs(new_idle.idle_stop_timeout_secs));
         }
         self.wake();
         if was_running && restart_if_running {
@@ -607,6 +652,7 @@ impl DaemonInner {
             if active.paused {
                 let _ = active.vm.resume();
                 active.paused = false;
+                active.auto_paused_since = None;
             }
             if let Ok(mut w) = active.agent_writer.lock() {
                 let _ = write_frame(&mut *w, &Frame::Shutdown);
@@ -635,56 +681,103 @@ impl DaemonInner {
         was_active
     }
 
-    fn maybe_idle_shutdown(&self) {
-        let Some(timeout) = self.current_idle_timeout() else {
+    fn maybe_handle_idle(&self) {
+        let ic = self.current_idle_config();
+        let Some(timeout) = ic.timeout else {
             return;
         };
-        let is_paused = self
-            .vm_state
-            .lock()
-            .is_ok_and(|g| g.as_ref().is_some_and(|a| a.paused));
-        if is_paused {
+        let empty = self.router.lock().is_ok_and(|r| r.is_empty());
+        if !empty {
             return;
         }
-        let expired = {
-            let empty = self.router.lock().is_ok_and(|r| r.is_empty());
-            if !empty {
-                false
-            } else if let Ok(idle) = self.idle_since.lock() {
-                idle.is_some_and(|t| t.elapsed() >= timeout)
-            } else {
-                false
-            }
+        let vm_pause_state = self
+            .vm_state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| (a.paused, a.auto_paused_since)));
+        let Some((is_paused, auto_paused_since)) = vm_pause_state else {
+            return;
         };
-        if expired && self.shutdown_vm() {
-            let distro = self.distro_label();
-            self.emit_notify(
-                NotifyLevel::Information,
-                "Linux VM Auto-Stopped",
-                format!("{distro} stopped after idle timeout to free memory."),
-            );
+
+        if !is_paused {
+            let expired = self
+                .idle_since
+                .lock()
+                .is_ok_and(|idle| idle.is_some_and(|t| t.elapsed() >= timeout));
+            if !expired {
+                return;
+            }
+            match ic.policy {
+                IdlePolicy::Stop => {
+                    if self.shutdown_vm() {
+                        let distro = self.distro_label();
+                        self.emit_notify(
+                            NotifyLevel::Information,
+                            "Linux VM Auto-Stopped",
+                            format!("{distro} stopped after idle timeout to free memory."),
+                        );
+                    }
+                }
+                IdlePolicy::Pause | IdlePolicy::PauseThenStop => {
+                    if self.auto_pause_vm() {
+                        let distro = self.distro_label();
+                        self.emit_notify(
+                            NotifyLevel::Information,
+                            "Linux VM Auto-Paused",
+                            format!("{distro} paused after idle timeout (0% CPU, instant resume)."),
+                        );
+                    }
+                }
+            }
+        } else if let Some(paused_since) = auto_paused_since {
+            let should_stop = match ic.policy {
+                IdlePolicy::Stop => true,
+                IdlePolicy::Pause => false,
+                IdlePolicy::PauseThenStop => ic
+                    .stop_timeout
+                    .is_some_and(|st| paused_since.elapsed() >= st),
+            };
+            if should_stop && self.shutdown_vm() {
+                let distro = self.distro_label();
+                self.emit_notify(
+                    NotifyLevel::Information,
+                    "Linux VM Auto-Stopped",
+                    format!("{distro} stopped after idle pause timeout to free memory."),
+                );
+            }
         }
     }
 
     fn next_poll_timeout_ms(&self) -> libc::c_int {
-        let Some(timeout) = self.current_idle_timeout() else {
+        let ic = self.current_idle_config();
+        let Some(timeout) = ic.timeout else {
             return -1;
         };
-        let vm_active_unpaused = self
-            .vm_state
-            .lock()
-            .is_ok_and(|g| g.as_ref().is_some_and(|a| !a.paused));
-        if !vm_active_unpaused {
-            return -1;
-        }
         let empty = self.router.lock().is_ok_and(|r| r.is_empty());
         if !empty {
             return -1;
         }
-        if let Ok(idle) = self.idle_since.lock()
-            && let Some(since) = *idle
+        let vm_pause_state = self
+            .vm_state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| (a.paused, a.auto_paused_since)));
+        let Some((is_paused, auto_paused_since)) = vm_pause_state else {
+            return -1;
+        };
+
+        if !is_paused {
+            if let Ok(idle) = self.idle_since.lock()
+                && let Some(since) = *idle
+            {
+                let rem = timeout.saturating_sub(since.elapsed());
+                return rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            }
+        } else if let Some(paused_since) = auto_paused_since
+            && ic.policy == IdlePolicy::PauseThenStop
+            && let Some(stop_timeout) = ic.stop_timeout
         {
-            let rem = timeout.saturating_sub(since.elapsed());
+            let rem = stop_timeout.saturating_sub(paused_since.elapsed());
             return rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
         }
         -1
@@ -1153,10 +1246,14 @@ impl RslDaemon {
         set_nonblocking_cloexec(wake_tx.as_raw_fd())?;
 
         let socket_path = cfg.socket_path.clone();
-        let initial_idle = cfg.idle_timeout;
+        let initial_idle_cfg = IdleConfig {
+            timeout: cfg.idle_timeout,
+            policy: cfg.idle_policy,
+            stop_timeout: cfg.idle_stop_timeout,
+        };
         let inner = Arc::new(DaemonInner {
             cfg,
-            idle_timeout: Mutex::new(initial_idle),
+            idle_cfg: Mutex::new(initial_idle_cfg),
             launcher,
             vm_state: Mutex::new(None),
             router: Arc::new(Mutex::new(HashMap::new())),
@@ -1245,7 +1342,7 @@ fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonI
     ];
 
     while !daemon.stop.load(Ordering::Acquire) {
-        daemon.maybe_idle_shutdown();
+        daemon.maybe_handle_idle();
         let timeout_ms = daemon.next_poll_timeout_ms();
 
         pfds[0].revents = 0;

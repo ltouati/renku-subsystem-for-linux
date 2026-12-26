@@ -638,6 +638,8 @@ mod tests {
                 memory_mib: 1024,
                 cpus: 2,
                 idle_timeout_secs: 60,
+                idle_policy: rsl_proto::IdlePolicy::PauseThenStop,
+                idle_stop_timeout_secs: rsl_proto::DEFAULT_IDLE_STOP_TIMEOUT_SECS,
                 enable_net: true,
                 enable_balloon: true,
                 enable_share: true,

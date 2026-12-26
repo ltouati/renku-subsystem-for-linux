@@ -26,7 +26,7 @@ use rsl::{
     client_exec_to_writer, client_list_routes, client_ping, client_shutdown, client_switch_distro,
     client_vm_control, client_vm_set_config,
 };
-use rsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, renku_to_linux_path};
+use rsl_proto::{DEFAULT_HOST_MOUNT, IdlePolicy, VmControlAction, VmRunState, renku_to_linux_path};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -125,6 +125,18 @@ struct Args {
     /// Disable one or more VM features (comma-separated: gui, audio, webcam, 3d, docker)
     #[arg(long, value_name = "FEATURES")]
     disable: Vec<String>,
+
+    /// Set VM idle policy live: `pause-then-stop` (default), `pause`, or `stop`
+    #[arg(long, value_name = "POLICY")]
+    idle_policy: Option<String>,
+
+    /// Set VM idle timeout in seconds before auto-pausing/stopping (0 = disable)
+    #[arg(long, value_name = "SECS")]
+    idle_timeout: Option<u64>,
+
+    /// Set seconds to remain auto-paused before auto-stopping (default: 1800 = 30 min, 0 = stay paused)
+    #[arg(long, value_name = "SECS")]
+    idle_stop_timeout: Option<u64>,
 
     /// Check `rsld` and VM status & configuration
     #[arg(long)]
@@ -1136,6 +1148,49 @@ fn main() -> ExitCode {
         }
     }
 
+    if args.idle_policy.is_some()
+        || args.idle_timeout.is_some()
+        || args.idle_stop_timeout.is_some()
+    {
+        let Ok(st) = client_vm_control(&sock, VmControlAction::Status) else {
+            eprintln!(
+                "rsl: failed to query rsld at '{}' (is rsld running?)",
+                sock.display()
+            );
+            return ExitCode::from(1);
+        };
+        let mut cfg = st.config;
+        if let Some(ref raw) = args.idle_policy {
+            let Some(policy) = IdlePolicy::parse(raw) else {
+                eprintln!(
+                    "rsl: invalid --idle-policy '{raw}' (valid: pause-then-stop, pause, stop)"
+                );
+                return ExitCode::from(2);
+            };
+            cfg.idle_policy = policy;
+        }
+        if let Some(secs) = args.idle_timeout {
+            cfg.idle_timeout_secs = secs;
+        }
+        if let Some(stop_secs) = args.idle_stop_timeout {
+            cfg.idle_stop_timeout_secs = stop_secs;
+        }
+        match client_vm_set_config(&sock, cfg, false) {
+            Ok(updated) => {
+                let c = updated.config;
+                println!(
+                    "Updated idle settings (applied live): timeout={}s | policy={} | stop_after_pause={}s",
+                    c.idle_timeout_secs, c.idle_policy, c.idle_stop_timeout_secs
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("rsl: failed to update idle settings: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     if args.status {
         match client_vm_control(&sock, VmControlAction::Status) {
             Ok(st) => {
@@ -1149,13 +1204,26 @@ fn main() -> ExitCode {
                 } else {
                     format!(" | distro={}", st.config.active_distro)
                 };
+                let idle_str = if st.config.idle_timeout_secs == 0 {
+                    "disabled".to_string()
+                } else if st.config.idle_policy == IdlePolicy::PauseThenStop
+                    && st.config.idle_stop_timeout_secs > 0
+                {
+                    format!(
+                        "{}s ({}, stop={}s)",
+                        st.config.idle_timeout_secs,
+                        st.config.idle_policy,
+                        st.config.idle_stop_timeout_secs
+                    )
+                } else {
+                    format!("{}s ({})", st.config.idle_timeout_secs, st.config.idle_policy)
+                };
                 println!(
-                    "rsld is running ({}) — VM: {state_str}{distro_suffix} | {} MiB RAM | {} vCPU(s) | {} active session(s) | idle={}s",
+                    "rsld is running ({}) — VM: {state_str}{distro_suffix} | {} MiB RAM | {} vCPU(s) | {} active session(s) | idle={idle_str}",
                     sock.display(),
                     st.config.memory_mib,
                     st.config.cpus,
                     st.active_sessions,
-                    st.config.idle_timeout_secs,
                 );
                 return ExitCode::SUCCESS;
             }

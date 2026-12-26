@@ -242,12 +242,67 @@ impl VmRunState {
     }
 }
 
+/// Default idle pause-to-stop timeout: 30 minutes (1800 seconds).
+pub const DEFAULT_IDLE_STOP_TIMEOUT_SECS: u64 = 1800;
+
+/// Policy applied by `rsld` when the Linux VM has 0 active sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IdlePolicy {
+    /// Auto-pause (`SIGSTOP`) after `idle_timeout_secs`, then auto-stop after
+    /// `idle_stop_timeout_secs` (default 30 min; `0` = stay paused).
+    #[default]
+    PauseThenStop = 0,
+    /// Auto-pause (`SIGSTOP`) after `idle_timeout_secs`; never auto-stop.
+    Pause = 1,
+    /// Auto-stop directly after `idle_timeout_secs` (legacy behavior).
+    Stop = 2,
+}
+
+impl IdlePolicy {
+    pub fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::PauseThenStop),
+            1 => Ok(Self::Pause),
+            2 => Ok(Self::Stop),
+            other => Err(invalid_data(format!("unknown IdlePolicy {other}"))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PauseThenStop => "pause-then-stop",
+            Self::Pause => "pause",
+            Self::Stop => "stop",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pause-then-stop" | "pause_then_stop" | "pausethenstop" => Some(Self::PauseThenStop),
+            "pause" => Some(Self::Pause),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for IdlePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Snapshot of runtime-configurable `rsld` VM parameters exchanged with the tray UI / CLI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VmConfigSnapshot {
     pub memory_mib: u64,
     pub cpus: u8,
     pub idle_timeout_secs: u64,
+    pub idle_policy: IdlePolicy,
+    pub idle_stop_timeout_secs: u64,
     pub enable_net: bool,
     pub enable_balloon: bool,
     pub enable_gui: bool,
@@ -397,6 +452,8 @@ fn push_vm_config(out: &mut Vec<u8>, cfg: &VmConfigSnapshot) -> io::Result<()> {
     for d in &cfg.available_distros {
         push_str(out, d)?;
     }
+    out.push(cfg.idle_policy as u8);
+    out.extend_from_slice(&cfg.idle_stop_timeout_secs.to_le_bytes());
     Ok(())
 }
 
@@ -701,10 +758,19 @@ impl<'a> SliceReader<'a> {
         for _ in 0..count {
             available_distros.push(self.read_str()?);
         }
+        let (idle_policy, idle_stop_timeout_secs) = if self.remaining() == 0 {
+            (IdlePolicy::default(), DEFAULT_IDLE_STOP_TIMEOUT_SECS)
+        } else {
+            let policy = IdlePolicy::from_u8(self.read_u8()?)?;
+            let stop_secs = self.read_u64()?;
+            (policy, stop_secs)
+        };
         Ok(VmConfigSnapshot {
             memory_mib,
             cpus,
             idle_timeout_secs,
+            idle_policy,
+            idle_stop_timeout_secs,
             enable_net: (flags & 1) != 0,
             enable_balloon: (flags & 2) != 0,
             enable_gui: (flags & 4) != 0,
@@ -1284,6 +1350,8 @@ mod tests {
                     memory_mib: 2048,
                     cpus: 4,
                     idle_timeout_secs: 60,
+                    idle_policy: IdlePolicy::PauseThenStop,
+                    idle_stop_timeout_secs: DEFAULT_IDLE_STOP_TIMEOUT_SECS,
                     enable_net: true,
                     enable_balloon: true,
                     enable_gui: true,
@@ -1306,6 +1374,8 @@ mod tests {
                     memory_mib: 4096,
                     cpus: 6,
                     idle_timeout_secs: 0,
+                    idle_policy: IdlePolicy::Pause,
+                    idle_stop_timeout_secs: 0,
                     enable_net: true,
                     enable_balloon: true,
                     enable_gui: true,
@@ -1546,5 +1616,41 @@ mod tests {
         };
         let wire3 = encode_frame(&bad_cwd).unwrap();
         assert!(decode_frame(&wire3).is_err());
+    }
+
+    #[test]
+    fn test_idle_policy_parse_and_legacy_vm_config_compat() {
+        assert_eq!(IdlePolicy::parse("pause-then-stop"), Some(IdlePolicy::PauseThenStop));
+        assert_eq!(IdlePolicy::parse("PAUSE"), Some(IdlePolicy::Pause));
+        assert_eq!(IdlePolicy::parse("stop"), Some(IdlePolicy::Stop));
+        assert_eq!(IdlePolicy::parse("invalid"), None);
+        assert_eq!(IdlePolicy::PauseThenStop.to_string(), "pause-then-stop");
+
+        // Strip trailing 9 bytes (idle_policy + idle_stop_timeout_secs) to simulate a legacy peer.
+        let frame = Frame::VmSetConfig {
+            config: VmConfigSnapshot {
+                memory_mib: 1024,
+                cpus: 2,
+                idle_timeout_secs: 60,
+                idle_policy: IdlePolicy::Stop,
+                idle_stop_timeout_secs: 300,
+                ..VmConfigSnapshot::default()
+            },
+            restart_if_running: false,
+        };
+        let full = encode_frame(&frame).unwrap();
+        let legacy = &full[..full.len() - 9];
+        match decode_frame(legacy).unwrap() {
+            Frame::VmSetConfig { config, .. } => {
+                assert_eq!(config.memory_mib, 1024);
+                assert_eq!(config.idle_timeout_secs, 60);
+                assert_eq!(config.idle_policy, IdlePolicy::PauseThenStop);
+                assert_eq!(config.idle_stop_timeout_secs, DEFAULT_IDLE_STOP_TIMEOUT_SECS);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        // Truncated trailing idle extension (1..=8 bytes) must fail closed.
+        let truncated = &full[..full.len() - 4];
+        assert!(decode_frame(truncated).is_err());
     }
 }

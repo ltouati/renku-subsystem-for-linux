@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static DISTRO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result, bail};
+use rsl_proto::{DEFAULT_IDLE_STOP_TIMEOUT_SECS, IdlePolicy};
 
 use crate::provision::DEFAULT_DISK_SIZE_GB;
 
@@ -59,6 +60,8 @@ pub struct DistroEntry {
     pub memory_mib: u64,
     pub cpus: u8,
     pub idle_timeout_secs: u64,
+    pub idle_policy: IdlePolicy,
+    pub idle_stop_timeout_secs: u64,
     pub enable_net: bool,
     pub enable_balloon: bool,
     pub enable_share: bool,
@@ -80,6 +83,8 @@ impl DistroEntry {
             memory_mib: 2048,
             cpus: 4,
             idle_timeout_secs: 60,
+            idle_policy: IdlePolicy::PauseThenStop,
+            idle_stop_timeout_secs: DEFAULT_IDLE_STOP_TIMEOUT_SECS,
             enable_net: true,
             enable_balloon: true,
             enable_share: true,
@@ -170,6 +175,16 @@ impl DistroRegistry {
                             entry.idle_timeout_secs = n;
                         }
                     }
+                    "idle_policy" => {
+                        if let Some(p) = IdlePolicy::parse(v) {
+                            entry.idle_policy = p;
+                        }
+                    }
+                    "idle_stop_timeout_secs" => {
+                        if let Ok(n) = v.parse::<u64>() {
+                            entry.idle_stop_timeout_secs = n;
+                        }
+                    }
                     "enable_net" => entry.enable_net = v == "true" || v == "1",
                     "enable_balloon" => entry.enable_balloon = v == "true" || v == "1",
                     "enable_share" => entry.enable_share = v == "true" || v == "1",
@@ -222,6 +237,8 @@ impl DistroRegistry {
                  memory_mib={}\n\
                  cpus={}\n\
                  idle_timeout_secs={}\n\
+                 idle_policy={}\n\
+                 idle_stop_timeout_secs={}\n\
                  enable_net={}\n\
                  enable_balloon={}\n\
                  enable_share={}\n\
@@ -237,6 +254,8 @@ impl DistroRegistry {
                 entry.memory_mib,
                 entry.cpus,
                 entry.idle_timeout_secs,
+                entry.idle_policy,
+                entry.idle_stop_timeout_secs,
                 entry.enable_net,
                 entry.enable_balloon,
                 entry.enable_share,
@@ -399,6 +418,8 @@ mod tests {
         let mut ubuntu = DistroEntry::new_managed(&dir, "ubuntu", "ubuntu");
         ubuntu.memory_mib = 3072;
         ubuntu.cpus = 4;
+        ubuntu.idle_policy = IdlePolicy::Pause;
+        ubuntu.idle_stop_timeout_secs = 900;
         reg.upsert(ubuntu.clone(), true).unwrap();
 
         let mut alpine = DistroEntry::new_managed(&dir, "alpine", "alpine");
@@ -413,6 +434,16 @@ mod tests {
         assert_eq!(reloaded.default_name(), Some("ubuntu"));
         assert_eq!(reloaded.names(), vec!["alpine", "ubuntu"]);
         assert_eq!(reloaded.get("ubuntu").unwrap().memory_mib, 3072);
+        assert_eq!(reloaded.get("ubuntu").unwrap().idle_policy, IdlePolicy::Pause);
+        assert_eq!(reloaded.get("ubuntu").unwrap().idle_stop_timeout_secs, 900);
+        assert_eq!(
+            reloaded.get("alpine").unwrap().idle_policy,
+            IdlePolicy::PauseThenStop
+        );
+        assert_eq!(
+            reloaded.get("alpine").unwrap().idle_stop_timeout_secs,
+            DEFAULT_IDLE_STOP_TIMEOUT_SECS
+        );
         assert!(!reloaded.get("alpine").unwrap().enable_gui);
 
         reloaded.set_default("alpine").unwrap();

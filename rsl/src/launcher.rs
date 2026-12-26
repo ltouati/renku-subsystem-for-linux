@@ -11,14 +11,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rsl_proto::VmConfigSnapshot;
+use rsl_proto::{DEFAULT_IDLE_STOP_TIMEOUT_SECS, IdlePolicy, VmConfigSnapshot};
 
 use crate::distro::DistroRegistry;
 use crate::interop::{
     InteropServer, RenkuHostExecutor, SshAgentHostBridge, interop_vsock_socket_path,
 };
 use crate::provision::ProvisionConfig;
-use crate::{AgentEndpoint, PortForwardSink, RouteSink, RunningVm, VmLauncher};
+use crate::{
+    AgentEndpoint, DistroIdleConfig, PortForwardSink, RouteSink, RunningVm, VmLauncher,
+};
 
 /// Derive the host Unix socket path `VirtioVsock` connects to when the guest
 /// opens `AF_VSOCK (VMADDR_CID_HOST, gui_port)`: `<vsock_socket>_<gui_port>`.
@@ -609,6 +611,8 @@ impl VmLauncher for VmmCliLauncher {
             memory_mib: cfg.memory_mib,
             cpus: cfg.num_cpus,
             idle_timeout_secs: 0,
+            idle_policy: IdlePolicy::PauseThenStop,
+            idle_stop_timeout_secs: DEFAULT_IDLE_STOP_TIMEOUT_SECS,
             enable_net: cfg.enable_net,
             enable_balloon: cfg.enable_balloon,
             enable_gui: cfg.gui_binary.is_some(),
@@ -645,7 +649,7 @@ impl VmLauncher for VmmCliLauncher {
         Ok(())
     }
 
-    fn switch_distro(&self, name: &str) -> anyhow::Result<u64> {
+    fn switch_distro(&self, name: &str) -> anyhow::Result<DistroIdleConfig> {
         let mut cfg = self
             .cfg
             .write()
@@ -685,7 +689,11 @@ impl VmLauncher for VmmCliLauncher {
                 prov.distro = d;
             }
         }
-        Ok(entry.idle_timeout_secs)
+        Ok(DistroIdleConfig {
+            idle_timeout_secs: entry.idle_timeout_secs,
+            idle_policy: entry.idle_policy,
+            idle_stop_timeout_secs: entry.idle_stop_timeout_secs,
+        })
     }
 
     fn update_config(&self, new_cfg: &VmConfigSnapshot) -> anyhow::Result<()> {

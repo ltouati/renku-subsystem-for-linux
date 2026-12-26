@@ -12,8 +12,8 @@ use rsl::notify::RenkuNotificationSink;
 use rsl::provision::{DEFAULT_CACHE_DIR, DEFAULT_DISK_SIZE_GB, Distro, ProvisionConfig};
 use rsl::shortcuts::{DEFAULT_DAEMON_AUTOSTART_SCRIPT, write_daemon_autostart_script};
 use rsl::{DEFAULT_SOCKET_PATH, DaemonConfig, RslDaemon};
-use rsl_proto::DEFAULT_AGENT_PORT;
 use rsl_proto::gui::DEFAULT_GUI_PORT;
+use rsl_proto::{DEFAULT_AGENT_PORT, DEFAULT_IDLE_STOP_TIMEOUT_SECS, IdlePolicy};
 
 fn absolutize(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
@@ -135,9 +135,17 @@ struct Args {
     #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
     socket: PathBuf,
 
-    /// Idle timeout in seconds before auto-shutting down the Linux VM (0 = disable)
+    /// Idle timeout in seconds before auto-pausing (or auto-stopping under `--idle-policy stop`) the Linux VM (0 = disable)
     #[arg(long)]
     idle_timeout: Option<u64>,
+
+    /// Idle policy when the VM has 0 active sessions: `pause-then-stop` (default), `pause`, or `stop`
+    #[arg(long, value_name = "POLICY")]
+    idle_policy: Option<String>,
+
+    /// Seconds to stay auto-paused before auto-stopping the VM to free all RAM (default: 1800 = 30 min, 0 = stay paused)
+    #[arg(long, value_name = "SECS")]
+    idle_stop_timeout: Option<u64>,
 
     /// Maximum seconds to wait for `rsl-agent` on cold boot
     #[arg(long, default_value_t = 20)]
@@ -325,6 +333,15 @@ fn main() -> anyhow::Result<()> {
 
     // Resolve active distro & disk from explicit `--disk` or multi-distro registry.
     let zero_flag_mode = args.disk.is_none();
+    let cli_idle_policy = match args.idle_policy.as_deref() {
+        Some(raw) => Some(IdlePolicy::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --idle-policy '{raw}' (expected: pause-then-stop, pause, or stop)"
+            )
+        })?),
+        None => None,
+    };
+
     let (
         active_distro,
         disk_abs,
@@ -332,6 +349,8 @@ fn main() -> anyhow::Result<()> {
         resolved_memory,
         resolved_cpus,
         resolved_idle,
+        resolved_idle_policy,
+        resolved_idle_stop,
         resolved_net,
         resolved_balloon,
         resolved_share,
@@ -346,6 +365,10 @@ fn main() -> anyhow::Result<()> {
         let mem = args.memory.unwrap_or(512);
         let cpus = args.cpus.unwrap_or(1);
         let idle = args.idle_timeout.unwrap_or(60);
+        let idle_policy = cli_idle_policy.unwrap_or(IdlePolicy::PauseThenStop);
+        let idle_stop = args
+            .idle_stop_timeout
+            .unwrap_or(DEFAULT_IDLE_STOP_TIMEOUT_SECS);
         let mut active_name = String::new();
         let mut matched_entry: Option<DistroEntry> = None;
         if use_registry && !args.no_save_autostart {
@@ -363,6 +386,8 @@ fn main() -> anyhow::Result<()> {
                         memory_mib: mem,
                         cpus,
                         idle_timeout_secs: idle,
+                        idle_policy,
+                        idle_stop_timeout_secs: idle_stop,
                         enable_net: !args.no_net,
                         enable_balloon: args.balloon,
                         enable_share: !args.no_share,
@@ -394,6 +419,8 @@ fn main() -> anyhow::Result<()> {
             mem,
             cpus,
             idle,
+            idle_policy,
+            idle_stop,
             !args.no_net,
             args.balloon,
             !args.no_share,
@@ -430,6 +457,9 @@ fn main() -> anyhow::Result<()> {
             args.memory.unwrap_or(entry.memory_mib),
             args.cpus.unwrap_or(entry.cpus),
             args.idle_timeout.unwrap_or(entry.idle_timeout_secs),
+            cli_idle_policy.unwrap_or(entry.idle_policy),
+            args.idle_stop_timeout
+                .unwrap_or(entry.idle_stop_timeout_secs),
             if args.no_net { false } else { entry.enable_net },
             if args.no_balloon {
                 false
@@ -499,6 +529,10 @@ fn main() -> anyhow::Result<()> {
             args.socket.to_string_lossy().into_owned(),
             "--idle-timeout".into(),
             resolved_idle.to_string(),
+            "--idle-policy".into(),
+            resolved_idle_policy.to_string(),
+            "--idle-stop-timeout".into(),
+            resolved_idle_stop.to_string(),
             "--boot-timeout".into(),
             args.boot_timeout.to_string(),
             "--no-save-autostart".into(),
@@ -636,6 +670,8 @@ fn main() -> anyhow::Result<()> {
                 entry.memory_mib = snap.memory_mib;
                 entry.cpus = snap.cpus;
                 entry.idle_timeout_secs = snap.idle_timeout_secs;
+                entry.idle_policy = snap.idle_policy;
+                entry.idle_stop_timeout_secs = snap.idle_stop_timeout_secs;
                 entry.enable_net = snap.enable_net;
                 entry.enable_balloon = snap.enable_balloon;
                 entry.enable_share = snap.enable_share;
@@ -667,6 +703,10 @@ fn main() -> anyhow::Result<()> {
                 socket_p.to_string_lossy().into_owned(),
                 "--idle-timeout".into(),
                 snap.idle_timeout_secs.to_string(),
+                "--idle-policy".into(),
+                snap.idle_policy.to_string(),
+                "--idle-stop-timeout".into(),
+                snap.idle_stop_timeout_secs.to_string(),
                 "--boot-timeout".into(),
                 boot_timeout_p.to_string(),
                 "--no-save-autostart".into(),
@@ -795,6 +835,11 @@ fn main() -> anyhow::Result<()> {
     } else {
         Some(Duration::from_secs(resolved_idle))
     };
+    let idle_stop_timeout = if resolved_idle_stop == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(resolved_idle_stop))
+    };
 
     let notifier: Option<Arc<dyn rsl::notify::NotificationSink>> =
         if args.no_notify || std::env::var_os("RSL_NO_NOTIFY").is_some() {
@@ -807,6 +852,8 @@ fn main() -> anyhow::Result<()> {
         DaemonConfig {
             socket_path: args.socket.clone(),
             idle_timeout,
+            idle_policy: resolved_idle_policy,
+            idle_stop_timeout,
             boot_timeout: Duration::from_secs(args.boot_timeout),
         },
         launcher,
