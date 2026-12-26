@@ -161,6 +161,11 @@ def main() -> None:
         "bin/rsl-gui": renku_rel / "rsl-gui",
         "data/rsl/rsl-tray": tray_bin,
         "data/rsl/rsl-agent": musl_rel / "rsl-agent",
+        "add-ons/RenkuShell/ControlCenter/rsl-cc-vm": renku_rel / "rsl-cc-vm",
+        "add-ons/RenkuShell/ControlCenter/rsl-cc-shell": renku_rel / "rsl-cc-shell",
+        "add-ons/RenkuShell/ControlCenter/rsl-cc-resources": renku_rel / "rsl-cc-resources",
+        "add-ons/RenkuShell/Notifications/rsl-notify-customizer": renku_rel
+        / "rsl-notify-customizer",
     }
     for rel_dst, src in required_bins.items():
         if not src.is_file():
@@ -218,6 +223,14 @@ def main() -> None:
         launch_dst = stage / "data/user_launch/rsl"
         launch_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(launch_src, launch_dst)
+
+        # Install declarative RenkuShell Notification Center rules (non-world-writable regular file)
+        notif_rules_src = VMM_ROOT / "packaging/rsl_notifications.json"
+        if notif_rules_src.is_file():
+            notif_rules_dst = stage / "settings/RenkuShell/notifications.d/rsl.json"
+            notif_rules_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(notif_rules_src, notif_rules_dst)
+            notif_rules_dst.chmod(0o644)
 
         # Guest bootstrap initramfs (required for first-run QCOW2 auto-provisioning)
         if not args.no_bootstrap:

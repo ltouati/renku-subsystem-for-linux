@@ -8,9 +8,11 @@ pub mod doctor;
 pub mod hostenv;
 pub mod interop;
 pub mod launcher;
+pub mod notify;
 pub mod oci;
 pub mod provision;
 pub mod router;
+pub mod shell_sdk;
 pub mod shortcuts;
 pub mod snapshots;
 pub mod terminal;
@@ -784,5 +786,75 @@ mod tests {
         assert_eq!(st.state, VmRunState::Stopped);
 
         daemon.stop();
+    }
+
+    #[test]
+    fn test_daemon_emits_lifecycle_notifications() {
+        use std::sync::Mutex;
+
+        use rsl_proto::VmControlAction;
+        use tempfile::tempdir;
+
+        use crate::notify::{NotificationSink, NotifyLevel};
+
+        struct RecordingSink {
+            events: Mutex<Vec<(NotifyLevel, String, String)>>,
+        }
+
+        impl NotificationSink for RecordingSink {
+            fn send(&self, level: NotifyLevel, title: &str, body: &str) {
+                self.events.lock().unwrap().push((
+                    level,
+                    title.to_string(),
+                    body.to_string(),
+                ));
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let sock = dir.path().join("rsld-notify.sock");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+
+        let daemon = RslDaemon::start_with_notifier(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: None,
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(MockLauncher {
+                launches: Arc::clone(&launches),
+            }),
+            Some(Arc::clone(&sink) as Arc<dyn NotificationSink>),
+        )
+        .unwrap();
+
+        let _ = client_vm_control(&sock, VmControlAction::Start).unwrap();
+        let _ = client_vm_control(&sock, VmControlAction::Pause).unwrap();
+        let _ = client_vm_control(&sock, VmControlAction::Resume).unwrap();
+        let _ = client_vm_control(&sock, VmControlAction::Restart).unwrap();
+        let _ = client_vm_control(&sock, VmControlAction::Stop).unwrap();
+
+        daemon.stop();
+
+        let titles: Vec<String> = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, t, _)| t.clone())
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Linux VM Started",
+                "Linux VM Paused",
+                "Linux VM Resumed",
+                "Linux VM Restarted",
+                "Linux VM Stopped",
+            ]
+        );
     }
 }

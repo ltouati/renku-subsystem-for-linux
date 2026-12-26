@@ -857,6 +857,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "renku-shell-sdk"
+version = "0.1.0"
+source = "git+https://github.com/ltouati/RenkuShell#b4504204bce5b32346197b1a3dc4e38d135c9d67"
+
+[[package]]
 name = "renku-shm"
 version = "0.1.0"
 source = "git+https://github.com/ltouati/renku-virtualization#497c1624e0457968841ee8751ce3f50636c86e3e"
@@ -914,6 +919,7 @@ dependencies = [
  "clap",
  "libc 1.0.0-alpha.3",
  "qcow2",
+ "renku-shell-sdk",
  "rsl-agent",
  "rsl-proto",
  "rustls",

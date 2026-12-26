@@ -40,18 +40,28 @@ BUILD_PREREQUIRES="
 
 BUILD()
 {
-	cargo build --release --bin rsld --bin rsl --bin rsl-gui
+	cargo build --release --bin rsld --bin rsl --bin rsl-gui \
+		--bin rsl-cc-vm --bin rsl-cc-shell --bin rsl-cc-resources \
+		--bin rsl-notify-customizer
 	xres -o target/release/rsl-gui target/release/rsl_icon.rsrc
 }
 
 INSTALL()
 {
-	mkdir -p "$binDir" "$dataDir/rsl" "$dataDir/user_launch"
+	mkdir -p "$binDir" "$dataDir/rsl" "$dataDir/user_launch" \
+		"$addOnsDir/RenkuShell/ControlCenter" \
+		"$addOnsDir/RenkuShell/Notifications" \
+		"$settingsDir/RenkuShell/notifications.d"
 	cp target/release/rsld "$binDir/rsld"
 	cp target/release/rsl "$binDir/rsl"
 	cp target/release/rsl-gui "$binDir/rsl-gui"
 	cp target/release/rsl-tray "$dataDir/rsl/rsl-tray"
 	cp packaging/rsl.launch "$dataDir/user_launch/rsl"
+	cp target/release/rsl-cc-vm "$addOnsDir/RenkuShell/ControlCenter/rsl-cc-vm"
+	cp target/release/rsl-cc-shell "$addOnsDir/RenkuShell/ControlCenter/rsl-cc-shell"
+	cp target/release/rsl-cc-resources "$addOnsDir/RenkuShell/ControlCenter/rsl-cc-resources"
+	cp target/release/rsl-notify-customizer "$addOnsDir/RenkuShell/Notifications/rsl-notify-customizer"
+	cp packaging/rsl_notifications.json "$settingsDir/RenkuShell/notifications.d/rsl.json"
 
 	# Optional prebuilt guest assets (if staged alongside sources)
 	if [ -f target/x86_64-unknown-linux-musl/release/rsl-agent ]; then

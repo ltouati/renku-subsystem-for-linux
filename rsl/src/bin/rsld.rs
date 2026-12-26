@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::Parser;
 use rsl::distro::{DistroEntry, DistroRegistry, default_config_dir, managed_disk_path};
 use rsl::launcher::{VmmCliConfig, VmmCliLauncher, detect_host_guest_user};
+use rsl::notify::RenkuNotificationSink;
 use rsl::provision::{DEFAULT_CACHE_DIR, DEFAULT_DISK_SIZE_GB, Distro, ProvisionConfig};
 use rsl::shortcuts::{DEFAULT_DAEMON_AUTOSTART_SCRIPT, write_daemon_autostart_script};
 use rsl::{DEFAULT_SOCKET_PATH, DaemonConfig, RslDaemon};
@@ -249,6 +250,10 @@ struct Args {
     /// Enable Docker engine autostart inside Linux guest
     #[arg(long)]
     docker: bool,
+
+    /// Disable host desktop notifications for VM lifecycle events
+    #[arg(long)]
+    no_notify: bool,
 }
 
 fn resolve_explicit_disk_features(
@@ -791,13 +796,21 @@ fn main() -> anyhow::Result<()> {
         Some(Duration::from_secs(resolved_idle))
     };
 
-    let daemon = RslDaemon::start(
+    let notifier: Option<Arc<dyn rsl::notify::NotificationSink>> =
+        if args.no_notify || std::env::var_os("RSL_NO_NOTIFY").is_some() {
+            None
+        } else {
+            Some(Arc::new(RenkuNotificationSink::new()))
+        };
+
+    let daemon = RslDaemon::start_with_notifier(
         DaemonConfig {
             socket_path: args.socket.clone(),
             idle_timeout,
             boot_timeout: Duration::from_secs(args.boot_timeout),
         },
         launcher,
+        notifier,
     )?;
 
     println!("rsld listening on {}", args.socket.display());

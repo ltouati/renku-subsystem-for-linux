@@ -16,6 +16,7 @@ use rsl_proto::{
     Frame, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState, read_frame, write_frame,
 };
 
+use crate::notify::{NotificationSink, NotifyLevel};
 use crate::{AgentEndpoint, DaemonConfig, PortForwardSink, RouteSink, RunningVm, VmLauncher};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -104,11 +105,27 @@ struct DaemonInner {
     idle_since: Mutex<Option<Instant>>,
     resource_stats: Mutex<Option<(u16, u32, u32)>>,
     balloon_reclaimed_mib: AtomicU32,
+    notifier: Option<Arc<dyn NotificationSink>>,
+    shutting_down_vm: AtomicBool,
     stop: AtomicBool,
     wake_tx: OwnedFd,
 }
 
 impl DaemonInner {
+    fn emit_notify(&self, level: NotifyLevel, title: &str, body: impl AsRef<str>) {
+        if let Some(ref sink) = self.notifier {
+            sink.send(level, title, body.as_ref());
+        }
+    }
+
+    fn distro_label(&self) -> String {
+        let name = self.launcher.config_snapshot().active_distro;
+        if name.trim().is_empty() {
+            "Linux".to_string()
+        } else {
+            name
+        }
+    }
     fn wake(&self) {
         let b = 1u8;
         let _ = unsafe {
@@ -150,7 +167,10 @@ impl DaemonInner {
     }
 
     /// Ensure the Linux VM is booted and the persistent `rsl-agent` control stream is connected.
-    fn ensure_agent_writer(self: &Arc<Self>) -> anyhow::Result<Arc<Mutex<AgentStream>>> {
+    fn ensure_agent_writer(
+        self: &Arc<Self>,
+        notify_on_boot: bool,
+    ) -> anyhow::Result<Arc<Mutex<AgentStream>>> {
         let mut guard = self
             .vm_state
             .lock()
@@ -238,7 +258,24 @@ impl DaemonInner {
             reader_join: Some(reader_join),
             paused: false,
         });
+        drop(guard);
         self.mark_activity();
+        if notify_on_boot {
+            let cfg = self.launcher.config_snapshot();
+            let distro = if cfg.active_distro.trim().is_empty() {
+                "Linux".to_string()
+            } else {
+                cfg.active_distro
+            };
+            self.emit_notify(
+                NotifyLevel::Information,
+                "Linux VM Started",
+                format!(
+                    "{distro} ({} vCPU, {} MiB) is ready.",
+                    cfg.cpus, cfg.memory_mib
+                ),
+            );
+        }
         Ok(agent_writer)
     }
 
@@ -359,27 +396,78 @@ impl DaemonInner {
     fn handle_vm_control(self: &Arc<Self>, action: VmControlAction) -> Frame {
         match action {
             VmControlAction::Status => self.vm_status_frame(true, ""),
-            VmControlAction::Start => match self.ensure_agent_writer() {
+            VmControlAction::Start => match self.ensure_agent_writer(true) {
                 Ok(_) => self.vm_status_frame(true, "VM started"),
-                Err(e) => self.vm_status_frame(false, format!("Failed to start VM: {e}")),
+                Err(e) => {
+                    let distro = self.distro_label();
+                    self.emit_notify(
+                        NotifyLevel::Error,
+                        "Linux VM Start Failed",
+                        format!("{distro}: {e}"),
+                    );
+                    self.vm_status_frame(false, format!("Failed to start VM: {e}"))
+                }
             },
             VmControlAction::Stop => {
-                self.shutdown_vm();
+                if self.shutdown_vm() {
+                    let distro = self.distro_label();
+                    self.emit_notify(
+                        NotifyLevel::Information,
+                        "Linux VM Stopped",
+                        format!("{distro} shut down cleanly."),
+                    );
+                }
                 self.vm_status_frame(true, "VM stopped")
             }
             VmControlAction::Pause => match self.pause_vm() {
-                Ok(()) => self.vm_status_frame(true, "VM paused"),
+                Ok(()) => {
+                    let distro = self.distro_label();
+                    self.emit_notify(
+                        NotifyLevel::Information,
+                        "Linux VM Paused",
+                        format!("{distro} execution paused."),
+                    );
+                    self.vm_status_frame(true, "VM paused")
+                }
                 Err(e) => self.vm_status_frame(false, e.to_string()),
             },
             VmControlAction::Resume => match self.resume_vm() {
-                Ok(()) => self.vm_status_frame(true, "VM resumed"),
+                Ok(()) => {
+                    let distro = self.distro_label();
+                    self.emit_notify(
+                        NotifyLevel::Information,
+                        "Linux VM Resumed",
+                        format!("{distro} execution resumed."),
+                    );
+                    self.vm_status_frame(true, "VM resumed")
+                }
                 Err(e) => self.vm_status_frame(false, e.to_string()),
             },
             VmControlAction::Restart => {
                 self.shutdown_vm();
-                match self.ensure_agent_writer() {
-                    Ok(_) => self.vm_status_frame(true, "VM restarted"),
-                    Err(e) => self.vm_status_frame(false, format!("Failed to restart VM: {e}")),
+                match self.ensure_agent_writer(false) {
+                    Ok(_) => {
+                        let cfg = self.launcher.config_snapshot();
+                        let distro = self.distro_label();
+                        self.emit_notify(
+                            NotifyLevel::Information,
+                            "Linux VM Restarted",
+                            format!(
+                                "{distro} ({} vCPU, {} MiB) is ready.",
+                                cfg.cpus, cfg.memory_mib
+                            ),
+                        );
+                        self.vm_status_frame(true, "VM restarted")
+                    }
+                    Err(e) => {
+                        let distro = self.distro_label();
+                        self.emit_notify(
+                            NotifyLevel::Error,
+                            "Linux VM Restart Failed",
+                            format!("{distro}: {e}"),
+                        );
+                        self.vm_status_frame(false, format!("Failed to restart VM: {e}"))
+                    }
                 }
             }
         }
@@ -408,12 +496,28 @@ impl DaemonInner {
             .is_ok_and(|mut g| g.as_mut().is_some_and(|a| a.vm.is_alive()));
         if restart_if_running && was_running {
             self.shutdown_vm();
-            match self.ensure_agent_writer() {
-                Ok(_) => self.vm_status_frame(true, "Configuration applied and VM restarted"),
-                Err(e) => self.vm_status_frame(
-                    false,
-                    format!("Configuration saved, but VM restart failed: {e}"),
-                ),
+            match self.ensure_agent_writer(false) {
+                Ok(_) => {
+                    let distro = self.distro_label();
+                    self.emit_notify(
+                        NotifyLevel::Information,
+                        "Linux VM Restarted",
+                        format!("{distro} applied updated VM configuration."),
+                    );
+                    self.vm_status_frame(true, "Configuration applied and VM restarted")
+                }
+                Err(e) => {
+                    let distro = self.distro_label();
+                    self.emit_notify(
+                        NotifyLevel::Error,
+                        "Linux VM Restart Failed",
+                        format!("{distro}: {e}"),
+                    );
+                    self.vm_status_frame(
+                        false,
+                        format!("Configuration saved, but VM restart failed: {e}"),
+                    )
+                }
             }
         } else {
             self.vm_status_frame(
@@ -456,28 +560,50 @@ impl DaemonInner {
         }
         self.wake();
         if was_running && restart_if_running {
-            match self.ensure_agent_writer() {
-                Ok(_) => self.vm_status_frame(true, format!("Switched to '{name}' and started VM")),
-                Err(e) => self.vm_status_frame(
-                    false,
-                    format!("Switched to '{name}' but VM start failed: {e}"),
-                ),
+            match self.ensure_agent_writer(false) {
+                Ok(_) => {
+                    self.emit_notify(
+                        NotifyLevel::Information,
+                        "Switched Linux Distro",
+                        format!("Switched to {name} and started VM."),
+                    );
+                    self.vm_status_frame(true, format!("Switched to '{name}' and started VM"))
+                }
+                Err(e) => {
+                    self.emit_notify(
+                        NotifyLevel::Error,
+                        "Linux VM Start Failed",
+                        format!("Switched to {name}, but VM start failed: {e}"),
+                    );
+                    self.vm_status_frame(
+                        false,
+                        format!("Switched to '{name}' but VM start failed: {e}"),
+                    )
+                }
             }
         } else {
+            self.emit_notify(
+                NotifyLevel::Information,
+                "Switched Linux Distro",
+                format!("Active distribution is now {name}."),
+            );
             self.vm_status_frame(true, format!("Switched active distro to '{name}'"))
         }
     }
 
-    fn shutdown_vm(&self) {
+    fn shutdown_vm(&self) -> bool {
+        self.shutting_down_vm.store(true, Ordering::Release);
         if let Ok(mut rs) = self.resource_stats.lock() {
             *rs = None;
         }
         self.balloon_reclaimed_mib.store(0, Ordering::Release);
+        let mut was_active = false;
         // Hold `vm_state` across the entire teardown so a concurrent `ensure_agent_writer()`
         // cannot launch a new `vmm-cli` before the old one exits and releases `host_agent_port`.
         if let Ok(mut guard) = self.vm_state.lock()
             && let Some(mut active) = guard.take()
         {
+            was_active = true;
             if active.paused {
                 let _ = active.vm.resume();
                 active.paused = false;
@@ -505,6 +631,8 @@ impl DaemonInner {
         if let Ok(mut idle) = self.idle_since.lock() {
             *idle = None;
         }
+        self.shutting_down_vm.store(false, Ordering::Release);
+        was_active
     }
 
     fn maybe_idle_shutdown(&self) {
@@ -528,8 +656,13 @@ impl DaemonInner {
                 false
             }
         };
-        if expired {
-            self.shutdown_vm();
+        if expired && self.shutdown_vm() {
+            let distro = self.distro_label();
+            self.emit_notify(
+                NotifyLevel::Information,
+                "Linux VM Auto-Stopped",
+                format!("{distro} stopped after idle timeout to free memory."),
+            );
         }
     }
 
@@ -740,6 +873,15 @@ fn run_agent_reader(
         rsink.clear_routes();
     }
 
+    if !daemon.shutting_down_vm.load(Ordering::Acquire) && !daemon.stop.load(Ordering::Acquire) {
+        let distro = daemon.distro_label();
+        daemon.emit_notify(
+            NotifyLevel::Error,
+            "Linux VM Stopped Unexpectedly",
+            format!("{distro} agent connection closed unexpectedly."),
+        );
+    }
+
     // Agent disconnected: notify any still-attached clients with exit code 1.
     if let Ok(mut map) = daemon.router.lock() {
         for (_, client) in map.drain() {
@@ -783,7 +925,14 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
                 }
             }
             Frame::Shutdown => {
-                daemon.shutdown_vm();
+                if daemon.shutdown_vm() {
+                    let distro = daemon.distro_label();
+                    daemon.emit_notify(
+                        NotifyLevel::Information,
+                        "Linux VM Stopped",
+                        format!("{distro} shut down cleanly."),
+                    );
+                }
                 if let Ok(mut w) = client_writer.lock() {
                     let _ = write_frame(&mut *w, &Frame::Pong);
                 }
@@ -846,7 +995,7 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
                     continue;
                 }
                 daemon.mark_activity();
-                match daemon.ensure_agent_writer() {
+                match daemon.ensure_agent_writer(true) {
                     Ok(aw) => {
                         let sid = daemon.alloc_session_id();
                         if let Ok(mut router) = daemon.router.lock() {
@@ -974,6 +1123,14 @@ pub struct RslDaemon {
 
 impl RslDaemon {
     pub fn start(cfg: DaemonConfig, launcher: Arc<dyn VmLauncher>) -> anyhow::Result<Self> {
+        Self::start_with_notifier(cfg, launcher, None)
+    }
+
+    pub fn start_with_notifier(
+        cfg: DaemonConfig,
+        launcher: Arc<dyn VmLauncher>,
+        notifier: Option<Arc<dyn NotificationSink>>,
+    ) -> anyhow::Result<Self> {
         let listener = rsl_proto::bind_private_unix_listener(&cfg.socket_path).map_err(|e| {
             if e.kind() == io::ErrorKind::AddrInUse {
                 anyhow::anyhow!(
@@ -1007,6 +1164,8 @@ impl RslDaemon {
             idle_since: Mutex::new(None),
             resource_stats: Mutex::new(None),
             balloon_reclaimed_mib: AtomicU32::new(0),
+            notifier,
+            shutting_down_vm: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake_tx,
         });

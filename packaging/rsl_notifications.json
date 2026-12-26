@@ -1,0 +1,33 @@
+{
+  "rules": [
+    {
+      "match_group": "RSL",
+      "accent": "#e07a22",
+      "badge": "RSL",
+      "icon": "terminal",
+      "actions": [
+        {
+          "id": "open-terminal",
+          "label": "Open Terminal",
+          "open_app": "/boot/system/apps/Terminal"
+        }
+      ]
+    },
+    {
+      "match_group": "RSL",
+      "match_title_contains": "Failed",
+      "accent": "#d94848",
+      "badge": "Error",
+      "icon": "warning",
+      "pinned": true
+    },
+    {
+      "match_group": "RSL",
+      "match_title_contains": "Unexpectedly",
+      "accent": "#d94848",
+      "badge": "Error",
+      "icon": "warning",
+      "pinned": true
+    }
+  ]
+}
