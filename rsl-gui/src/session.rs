@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -395,68 +395,332 @@ impl Drop for GuiListener {
     }
 }
 
-struct ActiveSender {
-    conn_id: u64,
-    writer: ClientStream,
+enum SessionCmd {
+    Connected {
+        conn_id: u64,
+        writer: ClientStream,
+    },
+    Disconnected {
+        conn_id: u64,
+        reply: mpsc::SyncSender<()>,
+    },
+    ShutdownActive,
+    SendHostMsg(GuiHostMsg),
+    RegisterWindow {
+        window_id: u32,
+        reply: mpsc::SyncSender<bool>,
+    },
+    IsWindowOpen {
+        window_id: u32,
+        reply: mpsc::SyncSender<bool>,
+    },
+    DestroyWindow {
+        window_id: u32,
+    },
+    GuestClipboardSet {
+        text: String,
+    },
+    SyncKeymap {
+        force: bool,
+        reply: Option<mpsc::SyncSender<()>>,
+    },
+    SyncClipboard {
+        force: bool,
+        only_if_focused: bool,
+        reply: Option<mpsc::SyncSender<()>>,
+    },
+    KeyEvent {
+        wid: u32,
+        renku_key: i32,
+        renku_mods: u32,
+        pressed: bool,
+        utf8: String,
+    },
+    Configure {
+        wid: u32,
+        width: u32,
+        height: u32,
+        active: bool,
+    },
+    CloseRequested {
+        wid: u32,
+        reply: mpsc::SyncSender<bool>,
+    },
+    SetClipboardEnabled(bool),
+    Stop,
 }
 
-#[derive(Default)]
-struct HostSender {
-    inner: Mutex<Option<ActiveSender>>,
+struct SessionActor {
+    backend: Arc<dyn GuiBackend>,
+    active_conn: Option<(u64, ClientStream)>,
+    keymap_last: String,
+    compiled_keymap: CompiledRenkuKeyMap,
+    last_synthetic_evdev: Option<u32>,
+    clipboard_last: String,
+    clipboard_enabled: bool,
+    open_windows: HashSet<u32>,
+    active_windows: HashSet<u32>,
+    close_sent: HashSet<u32>,
 }
 
-impl HostSender {
-    fn set(&self, conn_id: u64, writer: ClientStream) {
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(ActiveSender { conn_id, writer });
+impl SessionActor {
+    fn new(backend: Arc<dyn GuiBackend>) -> Self {
+        Self {
+            backend,
+            active_conn: None,
+            keymap_last: String::new(),
+            compiled_keymap: CompiledRenkuKeyMap::default(),
+            last_synthetic_evdev: None,
+            clipboard_last: String::new(),
+            clipboard_enabled: true,
+            open_windows: HashSet::new(),
+            active_windows: HashSet::new(),
+            close_sent: HashSet::new(),
         }
     }
 
-    fn clear(&self, conn_id: u64) {
-        if let Ok(mut guard) = self.inner.lock()
-            && guard.as_ref().is_some_and(|a| a.conn_id == conn_id)
-        {
-            *guard = None;
-        }
-    }
-
-    fn shutdown_active(&self) {
-        if let Ok(guard) = self.inner.lock()
-            && let Some(active) = guard.as_ref()
-        {
-            active.writer.shutdown_both();
-        }
-    }
-
-    fn send(&self, msg: &GuiHostMsg) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
+    fn send(&mut self, msg: &GuiHostMsg) -> bool {
+        let Some((_, ref mut writer)) = self.active_conn else {
             return false;
         };
-        let Some(active) = guard.as_mut() else {
-            return false;
-        };
-        write_gui_host_msg(&mut active.writer, msg).is_ok()
+        write_gui_host_msg(writer, msg).is_ok()
     }
+
+    fn sync_keymap(&mut self, force: bool) {
+        let Some(compiled) = self.backend.read_compiled_keymap() else {
+            return;
+        };
+        let xkb = compiled.xkb_keymap.clone();
+        if xkb.is_empty() || xkb.len() > MAX_GUI_KEYMAP_LEN {
+            return;
+        }
+        self.compiled_keymap = compiled;
+        if !force && self.keymap_last == xkb {
+            return;
+        }
+        self.keymap_last = xkb.clone();
+        self.send(&GuiHostMsg::Keymap { xkb_keymap: xkb });
+    }
+
+    fn sync_clipboard(&mut self, force: bool) {
+        if !self.clipboard_enabled {
+            return;
+        }
+        let Some(text) = self.backend.read_clipboard() else {
+            return;
+        };
+        if text.len() > MAX_GUI_CLIPBOARD_LEN {
+            return;
+        }
+        if !force && self.clipboard_last == text {
+            return;
+        }
+        self.clipboard_last = text.clone();
+        self.send(&GuiHostMsg::ClipboardUpdate { text });
+    }
+
+    fn handle_key(&mut self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool, utf8: &str) {
+        let xm = renku_mods_to_xkb(renku_mods);
+        let evdev = renku_keycode_to_evdev(renku_key);
+        if evdev != 0 {
+            self.send(&GuiHostMsg::KeyEvent {
+                window_id: wid,
+                keycode: evdev,
+                pressed,
+                mods_depressed: xm.depressed,
+                mods_latched: xm.latched,
+                mods_locked: xm.locked,
+            });
+            return;
+        }
+
+        // Fallback for synthetic input sources (e.g. HaikuRemoteDesktop) that deliver
+        // `key == 0` alongside the UTF-8 character in `bytes`/`raw_char`.
+        let resolved = if !utf8.is_empty() {
+            self.compiled_keymap.resolve_utf8(utf8)
+        } else {
+            None
+        };
+
+        if pressed {
+            let Some(stroke) = resolved else {
+                return;
+            };
+            self.last_synthetic_evdev = Some(stroke.evdev);
+            let base_depressed = xm.depressed & !(XKB_MOD_SHIFT | XKB_MOD_MOD5);
+            let base_locked = xm.locked & !XKB_MOD_LOCK;
+            self.send(&GuiHostMsg::KeyEvent {
+                window_id: wid,
+                keycode: stroke.evdev,
+                pressed: true,
+                mods_depressed: base_depressed | stroke.layer_depressed,
+                mods_latched: 0,
+                mods_locked: base_locked | stroke.layer_locked,
+            });
+        } else {
+            let release_evdev = resolved
+                .map(|s| s.evdev)
+                .or_else(|| self.last_synthetic_evdev.take());
+            if let Some(code) = release_evdev {
+                if self.last_synthetic_evdev == Some(code) {
+                    self.last_synthetic_evdev = None;
+                }
+                // Restore real host modifiers on release so synthetic Shift/Option never sticks.
+                self.send(&GuiHostMsg::KeyEvent {
+                    window_id: wid,
+                    keycode: code,
+                    pressed: false,
+                    mods_depressed: xm.depressed,
+                    mods_latched: xm.latched,
+                    mods_locked: xm.locked,
+                });
+            }
+        }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<SessionCmd>) {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                SessionCmd::Connected { conn_id, writer } => {
+                    self.active_conn = Some((conn_id, writer));
+                }
+                SessionCmd::Disconnected { conn_id, reply } => {
+                    if self.active_conn.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                        self.active_conn = None;
+                    }
+                    self.open_windows.clear();
+                    self.active_windows.clear();
+                    self.close_sent.clear();
+                    self.last_synthetic_evdev = None;
+                    let _ = reply.send(());
+                }
+                SessionCmd::ShutdownActive => {
+                    if let Some((_, ref writer)) = self.active_conn {
+                        writer.shutdown_both();
+                    }
+                }
+                SessionCmd::SendHostMsg(msg) => {
+                    self.send(&msg);
+                }
+                SessionCmd::RegisterWindow { window_id, reply } => {
+                    let allowed = if !self.open_windows.contains(&window_id)
+                        && self.open_windows.len() >= MAX_OPEN_WINDOWS
+                    {
+                        false
+                    } else {
+                        self.open_windows.insert(window_id);
+                        self.close_sent.remove(&window_id);
+                        true
+                    };
+                    let _ = reply.send(allowed);
+                }
+                SessionCmd::IsWindowOpen { window_id, reply } => {
+                    let _ = reply.send(self.open_windows.contains(&window_id));
+                }
+                SessionCmd::DestroyWindow { window_id } => {
+                    self.open_windows.remove(&window_id);
+                    self.active_windows.remove(&window_id);
+                    self.close_sent.remove(&window_id);
+                }
+                SessionCmd::GuestClipboardSet { text } => {
+                    if self.clipboard_enabled {
+                        self.clipboard_last = text.clone();
+                        self.backend.write_clipboard(&text);
+                    }
+                }
+                SessionCmd::SyncKeymap { force, reply } => {
+                    self.sync_keymap(force);
+                    if let Some(r) = reply {
+                        let _ = r.send(());
+                    }
+                }
+                SessionCmd::SyncClipboard {
+                    force,
+                    only_if_focused,
+                    reply,
+                } => {
+                    if !only_if_focused || !self.active_windows.is_empty() {
+                        self.sync_clipboard(force);
+                    }
+                    if let Some(r) = reply {
+                        let _ = r.send(());
+                    }
+                }
+                SessionCmd::KeyEvent {
+                    wid,
+                    renku_key,
+                    renku_mods,
+                    pressed,
+                    utf8,
+                } => {
+                    self.handle_key(wid, renku_key, renku_mods, pressed, &utf8);
+                }
+                SessionCmd::Configure {
+                    wid,
+                    width,
+                    height,
+                    active,
+                } => {
+                    if active {
+                        self.active_windows.insert(wid);
+                    } else {
+                        self.active_windows.remove(&wid);
+                    }
+                    self.send(&GuiHostMsg::WindowConfigure {
+                        window_id: wid,
+                        width,
+                        height,
+                        active,
+                    });
+                    if active {
+                        // Sync host clipboard lazily when the user focuses a Linux window.
+                        self.sync_clipboard(false);
+                    }
+                }
+                SessionCmd::CloseRequested { wid, reply } => {
+                    let already_sent = self.close_sent.contains(&wid);
+                    let sent = self.send(&GuiHostMsg::WindowClose { window_id: wid });
+                    let allow_close = if !sent || already_sent {
+                        self.open_windows.remove(&wid);
+                        self.active_windows.remove(&wid);
+                        self.close_sent.remove(&wid);
+                        true
+                    } else {
+                        self.close_sent.insert(wid);
+                        false
+                    };
+                    let _ = reply.send(allow_close);
+                }
+                SessionCmd::SetClipboardEnabled(enabled) => {
+                    self.clipboard_enabled = enabled;
+                }
+                SessionCmd::Stop => {
+                    if let Some((_, ref writer)) = self.active_conn {
+                        writer.shutdown_both();
+                    }
+                    self.active_conn = None;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct SessionLifecycle {
+    pending_shm: Option<ShmAttachment>,
+    server_thread: Option<JoinHandle<()>>,
+    actor_thread: Option<JoinHandle<()>>,
 }
 
 /// Core `rsl-gui` host session coordinating the native `GuiBackend` and the guest Wayland bridge.
 pub struct GuiSession {
     endpoint: ListenEndpoint,
     backend: Arc<dyn GuiBackend>,
-    sender: HostSender,
-    shm: Mutex<ShmAttachment>,
+    cmd_tx: mpsc::Sender<SessionCmd>,
     screen_w: AtomicU32,
     screen_h: AtomicU32,
     stop: AtomicBool,
-    keymap_last: Mutex<String>,
-    compiled_keymap: Mutex<CompiledRenkuKeyMap>,
-    last_synthetic_evdev: Mutex<Option<u32>>,
-    clipboard_last: Mutex<String>,
-    clipboard_enabled: AtomicBool,
-    open_windows: Mutex<HashSet<u32>>,
-    active_windows: Mutex<HashSet<u32>>,
-    close_sent: Mutex<HashSet<u32>>,
-    server_thread: Mutex<Option<JoinHandle<()>>>,
+    lifecycle: Mutex<SessionLifecycle>,
     scanout_sock_override: Option<PathBuf>,
     video_scanouts: Option<Arc<VideoScanoutRegistry>>,
 }
@@ -500,58 +764,79 @@ impl GuiSession {
         scanout_sock_override: Option<PathBuf>,
         video_scanouts: Option<Arc<VideoScanoutRegistry>>,
     ) -> Arc<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCmd>();
+        let actor_backend = Arc::clone(&backend);
+        let actor_thread = thread::Builder::new()
+            .name("rsl-gui-state".into())
+            .spawn(move || {
+                SessionActor::new(actor_backend).run(cmd_rx);
+            })
+            .ok();
         Arc::new(Self {
             endpoint,
             backend,
-            sender: HostSender::default(),
-            shm: Mutex::new(shm),
+            cmd_tx,
             screen_w: AtomicU32::new(1920),
             screen_h: AtomicU32::new(1080),
             stop: AtomicBool::new(false),
-            keymap_last: Mutex::new(String::new()),
-            compiled_keymap: Mutex::new(CompiledRenkuKeyMap::default()),
-            last_synthetic_evdev: Mutex::new(None),
-            clipboard_last: Mutex::new(String::new()),
-            clipboard_enabled: AtomicBool::new(true),
-            open_windows: Mutex::new(HashSet::new()),
-            active_windows: Mutex::new(HashSet::new()),
-            close_sent: Mutex::new(HashSet::new()),
-            server_thread: Mutex::new(None),
+            lifecycle: Mutex::new(SessionLifecycle {
+                pending_shm: Some(shm),
+                server_thread: None,
+                actor_thread,
+            }),
             scanout_sock_override,
             video_scanouts,
         })
     }
 
     pub fn set_clipboard_enabled(&self, enabled: bool) {
-        self.clipboard_enabled.store(enabled, Ordering::Release);
+        let _ = self.cmd_tx.send(SessionCmd::SetClipboardEnabled(enabled));
     }
 
     /// Start the background listener thread (called from `on_ready` or directly in tests).
     pub fn start_server(self: &Arc<Self>) -> io::Result<()> {
         let listener = GuiListener::bind(&self.endpoint)?;
+        let shm = self
+            .lifecycle
+            .lock()
+            .ok()
+            .and_then(|mut lc| lc.pending_shm.take())
+            .unwrap_or_else(|| ShmAttachment::new(None));
         let session = Arc::clone(self);
         let handle = thread::Builder::new()
             .name("rsl-gui-srv".into())
-            .spawn(move || session.server_loop(listener))
+            .spawn(move || session.server_loop(listener, shm))
             .map_err(io::Error::other)?;
-        if let Ok(mut slot) = self.server_thread.lock() {
-            *slot = Some(handle);
+        if let Ok(mut lc) = self.lifecycle.lock() {
+            lc.server_thread = Some(handle);
         }
         Ok(())
     }
 
-    /// Signal stop, interrupt active client socket, and join the listener thread.
+    /// Signal stop, interrupt active client socket, and join the listener and state actor threads.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.sender.shutdown_active();
-        if let Ok(mut slot) = self.server_thread.lock()
-            && let Some(h) = slot.take()
-        {
+        let _ = self.cmd_tx.send(SessionCmd::ShutdownActive);
+        let server_h = self
+            .lifecycle
+            .lock()
+            .ok()
+            .and_then(|mut lc| lc.server_thread.take());
+        if let Some(h) = server_h {
+            let _ = h.join();
+        }
+        let _ = self.cmd_tx.send(SessionCmd::Stop);
+        let actor_h = self
+            .lifecycle
+            .lock()
+            .ok()
+            .and_then(|mut lc| lc.actor_thread.take());
+        if let Some(h) = actor_h {
             let _ = h.join();
         }
     }
 
-    fn server_loop(self: Arc<Self>, listener: GuiListener) {
+    fn server_loop(self: Arc<Self>, listener: GuiListener, mut shm: ShmAttachment) {
         let mut next_conn_id = 1u64;
         while !self.stop.load(Ordering::SeqCst) {
             match listener.accept() {
@@ -568,19 +853,17 @@ impl GuiSession {
                             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                         );
                     }
-                    self.handle_connection(conn_id, stream);
-                    self.sender.clear(conn_id);
-                    if let Ok(mut ow) = self.open_windows.lock() {
-                        ow.clear();
-                    }
-                    if let Ok(mut aw) = self.active_windows.lock() {
-                        aw.clear();
-                    }
-                    if let Ok(mut cs) = self.close_sent.lock() {
-                        cs.clear();
-                    }
-                    if let Ok(mut ls) = self.last_synthetic_evdev.lock() {
-                        *ls = None;
+                    self.handle_connection(conn_id, stream, &mut shm);
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    if self
+                        .cmd_tx
+                        .send(SessionCmd::Disconnected {
+                            conn_id,
+                            reply: reply_tx,
+                        })
+                        .is_ok()
+                    {
+                        let _ = reply_rx.recv();
                     }
                     self.backend.destroy_all_windows();
                 }
@@ -593,7 +876,7 @@ impl GuiSession {
         }
     }
 
-    fn handle_connection(&self, conn_id: u64, mut stream: ClientStream) {
+    fn handle_connection(&self, conn_id: u64, mut stream: ClientStream, shm: &mut ShmAttachment) {
         match read_gui_guest_msg(&mut stream) {
             Ok(GuiGuestMsg::Hello { version }) if version == GUI_PROTOCOL_VERSION => {}
             _ => return,
@@ -611,27 +894,30 @@ impl GuiSession {
         let Ok(writer) = stream.try_clone() else {
             return;
         };
-        self.sender.set(conn_id, writer);
-        self.sync_host_keymap(true);
+        let _ = self.cmd_tx.send(SessionCmd::Connected { conn_id, writer });
+        let _ = self.cmd_tx.send(SessionCmd::SyncKeymap {
+            force: true,
+            reply: None,
+        });
         let theme_scheme = self.backend.read_theme_color_scheme();
         if theme_scheme != rsl_proto::gui::THEME_NO_PREFERENCE {
-            self.sender.send(&GuiHostMsg::ThemeUpdate {
-                color_scheme: theme_scheme,
-            });
+            let _ = self
+                .cmd_tx
+                .send(SessionCmd::SendHostMsg(GuiHostMsg::ThemeUpdate {
+                    color_scheme: theme_scheme,
+                }));
         }
         // Do NOT push host clipboard unconditionally on connect; push lazily once a Linux window
         // actually gains focus (`on_configure(..., active: true)`) so a disconnected/reconnecting
         // guest cannot snoop native host clipboard contents without a focused Linux window.
 
-        let attached_shm = self
-            .shm
-            .lock()
-            .map(|mut s| s.try_attach())
-            .unwrap_or(0);
-        self.sender.send(&GuiHostMsg::FrameAck {
-            window_id: 0,
-            seq: attached_shm as u32,
-        });
+        let attached_shm = shm.try_attach();
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::SendHostMsg(GuiHostMsg::FrameAck {
+                window_id: 0,
+                seq: attached_shm as u32,
+            }));
 
         let dmabuf_env = std::env::var("RENKU_RSL_DMABUF").ok();
         let dmabuf_disabled = dmabuf_env.as_deref() == Some("0");
@@ -642,7 +928,11 @@ impl GuiSession {
             && self.backend.supports_3d_overlay()
             && scanout_client.is_available();
         if dmabuf_enabled {
-            self.sender.send(&GuiHostMsg::DmabufCap { enabled: true });
+            let _ = self
+                .cmd_tx
+                .send(SessionCmd::SendHostMsg(GuiHostMsg::DmabufCap {
+                    enabled: true,
+                }));
         }
 
         let mut reader = std::io::BufReader::with_capacity(4096, stream);
@@ -663,21 +953,17 @@ impl GuiSession {
                     if window_id == 0 {
                         continue;
                     }
-                    let allowed = if let Ok(mut ow) = self.open_windows.lock() {
-                        if !ow.contains(&window_id) && ow.len() >= MAX_OPEN_WINDOWS {
-                            false
-                        } else {
-                            ow.insert(window_id);
-                            true
-                        }
-                    } else {
-                        false
-                    };
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    let allowed = self
+                        .cmd_tx
+                        .send(SessionCmd::RegisterWindow {
+                            window_id,
+                            reply: reply_tx,
+                        })
+                        .is_ok()
+                        && reply_rx.recv().unwrap_or(false);
                     if !allowed {
                         continue;
-                    }
-                    if let Ok(mut cs) = self.close_sent.lock() {
-                        cs.remove(&window_id);
                     }
                     self.backend.create_window(window_id, width, height, &title);
                 }
@@ -689,10 +975,15 @@ impl GuiSession {
                     png_bytes,
                     ..
                 } => {
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                     let known = self
-                        .open_windows
-                        .lock()
-                        .is_ok_and(|ow| ow.contains(&window_id));
+                        .cmd_tx
+                        .send(SessionCmd::IsWindowOpen {
+                            window_id,
+                            reply: reply_tx,
+                        })
+                        .is_ok()
+                        && reply_rx.recv().unwrap_or(false);
                     if known && has_valid_png_signature(&png_bytes) {
                         self.backend.set_window_icon(window_id, &png_bytes);
                     }
@@ -721,10 +1012,12 @@ impl GuiSession {
                         },
                         &pixels,
                     );
-                    self.sender.send(&GuiHostMsg::FrameAck {
-                        window_id,
-                        seq: 0,
-                    });
+                    let _ = self
+                        .cmd_tx
+                        .send(SessionCmd::SendHostMsg(GuiHostMsg::FrameAck {
+                            window_id,
+                            seq: 0,
+                        }));
                 }
                 GuiGuestMsg::WindowFrameShm {
                     window_id,
@@ -743,7 +1036,6 @@ impl GuiSession {
                     if let Some(len) = copy_len
                         && len > 0
                         && len <= MAX_SHM_COPY_BYTES
-                        && let Ok(shm) = self.shm.lock()
                     {
                         let rect = BlitRect {
                             buf_w: buf_width,
@@ -760,14 +1052,19 @@ impl GuiSession {
                         let flush = !has_queued_shm_for_window(reader.buffer(), window_id);
                         let _ = shm.with_raw_range(shm_offset as usize, len, |ptr, n| {
                             // SAFETY: `with_raw_range` bounds-checked `[shm_offset..shm_offset+len]`
-                            // against the mapped IVSHMEM area, and `shm` remains locked for the
-                            // duration of the blit so the area cannot be unmapped concurrently.
+                            // against the mapped IVSHMEM area, and `shm` is exclusively owned by
+                            // `server_loop` for the duration of the blit.
                             unsafe {
                                 self.backend.blit_window_raw(window_id, rect, ptr, n, flush);
                             }
                         });
                     }
-                    self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
+                    let _ = self
+                        .cmd_tx
+                        .send(SessionCmd::SendHostMsg(GuiHostMsg::FrameAck {
+                            window_id,
+                            seq,
+                        }));
                 }
                 GuiGuestMsg::WindowFrameDmabuf {
                     window_id,
@@ -809,28 +1106,19 @@ impl GuiSession {
                             window_id, tok, buf_width, buf_height, overlay_flags,
                         );
                     }
-                    self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
+                    let _ = self
+                        .cmd_tx
+                        .send(SessionCmd::SendHostMsg(GuiHostMsg::FrameAck {
+                            window_id,
+                            seq,
+                        }));
                 }
                 GuiGuestMsg::WindowDestroy { window_id } => {
-                    if let Ok(mut ow) = self.open_windows.lock() {
-                        ow.remove(&window_id);
-                    }
-                    if let Ok(mut aw) = self.active_windows.lock() {
-                        aw.remove(&window_id);
-                    }
-                    if let Ok(mut cs) = self.close_sent.lock() {
-                        cs.remove(&window_id);
-                    }
+                    let _ = self.cmd_tx.send(SessionCmd::DestroyWindow { window_id });
                     self.backend.destroy_window(window_id);
                 }
                 GuiGuestMsg::ClipboardSet { text } => {
-                    if !self.clipboard_enabled.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if let Ok(mut last) = self.clipboard_last.lock() {
-                        *last = text.clone();
-                    }
-                    self.backend.write_clipboard(&text);
+                    let _ = self.cmd_tx.send(SessionCmd::GuestClipboardSet { text });
                 }
                 GuiGuestMsg::CursorShape { window_id, shape } => {
                     self.backend.set_cursor_shape(window_id, shape);
@@ -843,48 +1131,32 @@ impl GuiSession {
     }
 
     pub fn sync_host_keymap(&self, force: bool) {
-        let Some(compiled) = self.backend.read_compiled_keymap() else {
-            return;
-        };
-        let xkb = compiled.xkb_keymap.clone();
-        if xkb.is_empty() || xkb.len() > MAX_GUI_KEYMAP_LEN {
-            return;
-        }
-        if let Ok(mut km) = self.compiled_keymap.lock() {
-            *km = compiled;
-        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(SessionCmd::SyncKeymap {
+                force,
+                reply: Some(reply_tx),
+            })
+            .is_ok()
         {
-            let Ok(mut last) = self.keymap_last.lock() else {
-                return;
-            };
-            if !force && *last == xkb {
-                return;
-            }
-            *last = xkb.clone();
+            let _ = reply_rx.recv();
         }
-        self.sender.send(&GuiHostMsg::Keymap { xkb_keymap: xkb });
     }
 
     pub fn sync_host_clipboard(&self, force: bool) {
-        if !self.clipboard_enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(text) = self.backend.read_clipboard() else {
-            return;
-        };
-        if text.len() > MAX_GUI_CLIPBOARD_LEN {
-            return;
-        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(SessionCmd::SyncClipboard {
+                force,
+                only_if_focused: false,
+                reply: Some(reply_tx),
+            })
+            .is_ok()
         {
-            let Ok(mut last) = self.clipboard_last.lock() else {
-                return;
-            };
-            if !force && *last == text {
-                return;
-            }
-            *last = text.clone();
+            let _ = reply_rx.recv();
         }
-        self.sender.send(&GuiHostMsg::ClipboardUpdate { text });
     }
 }
 
@@ -899,178 +1171,114 @@ impl GuiEventHandler for Arc<GuiSession> {
     }
 
     fn on_pointer_enter(&self, wid: u32, x: f32, y: f32) {
-        self.sender.send(&GuiHostMsg::PointerEnter {
-            window_id: wid,
-            x,
-            y,
-        });
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerEnter {
+                window_id: wid,
+                x,
+                y,
+            }));
     }
 
     fn on_pointer_leave(&self, wid: u32, _x: f32, _y: f32) {
-        self.sender.send(&GuiHostMsg::PointerLeave { window_id: wid });
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerLeave {
+                window_id: wid,
+            }));
     }
 
     fn on_pointer_motion(&self, wid: u32, x: f32, y: f32) {
-        self.sender.send(&GuiHostMsg::PointerMotion {
-            window_id: wid,
-            x,
-            y,
-        });
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerMotion {
+                window_id: wid,
+                x,
+                y,
+            }));
     }
 
     fn on_pointer_wheel(&self, wid: u32, dx: f32, dy: f32) {
-        self.sender.send(&GuiHostMsg::PointerWheel {
-            window_id: wid,
-            dx,
-            dy,
-        });
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerWheel {
+                window_id: wid,
+                dx,
+                dy,
+            }));
     }
 
     fn on_file_drop(&self, wid: u32, x: f32, y: f32, uris: String) {
-        self.sender.send(&GuiHostMsg::FileDrop {
-            window_id: wid,
-            x,
-            y,
-            uris,
-        });
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::SendHostMsg(GuiHostMsg::FileDrop {
+                window_id: wid,
+                x,
+                y,
+                uris,
+            }));
     }
 
     fn on_pointer_button(&self, wid: u32, linux_btn: u32, pressed: bool) {
-        self.sender.send(&GuiHostMsg::PointerButton {
-            window_id: wid,
-            button: linux_btn,
-            pressed,
-        });
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerButton {
+                window_id: wid,
+                button: linux_btn,
+                pressed,
+            }));
     }
 
     fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool, utf8: &str) {
-        let xm = renku_mods_to_xkb(renku_mods);
-        let evdev = renku_keycode_to_evdev(renku_key);
-        if evdev != 0 {
-            self.sender.send(&GuiHostMsg::KeyEvent {
-                window_id: wid,
-                keycode: evdev,
-                pressed,
-                mods_depressed: xm.depressed,
-                mods_latched: xm.latched,
-                mods_locked: xm.locked,
-            });
-            return;
-        }
-
-        // Fallback for synthetic input sources (e.g. HaikuRemoteDesktop) that deliver
-        // `key == 0` alongside the UTF-8 character in `bytes`/`raw_char`.
-        let resolved = if !utf8.is_empty() {
-            self.compiled_keymap
-                .lock()
-                .ok()
-                .and_then(|km| km.resolve_utf8(utf8))
-        } else {
-            None
-        };
-
-        if pressed {
-            let Some(stroke) = resolved else {
-                return;
-            };
-            if let Ok(mut last) = self.last_synthetic_evdev.lock() {
-                *last = Some(stroke.evdev);
-            }
-            let base_depressed = xm.depressed & !(XKB_MOD_SHIFT | XKB_MOD_MOD5);
-            let base_locked = xm.locked & !XKB_MOD_LOCK;
-            self.sender.send(&GuiHostMsg::KeyEvent {
-                window_id: wid,
-                keycode: stroke.evdev,
-                pressed: true,
-                mods_depressed: base_depressed | stroke.layer_depressed,
-                mods_latched: 0,
-                mods_locked: base_locked | stroke.layer_locked,
-            });
-        } else {
-            let release_evdev = resolved.map(|s| s.evdev).or_else(|| {
-                self.last_synthetic_evdev
-                    .lock()
-                    .ok()
-                    .and_then(|mut last| last.take())
-            });
-            if let Some(code) = release_evdev {
-                if let Ok(mut last) = self.last_synthetic_evdev.lock()
-                    && *last == Some(code)
-                {
-                    *last = None;
-                }
-                // Restore real host modifiers on release so synthetic Shift/Option never sticks.
-                self.sender.send(&GuiHostMsg::KeyEvent {
-                    window_id: wid,
-                    keycode: code,
-                    pressed: false,
-                    mods_depressed: xm.depressed,
-                    mods_latched: xm.latched,
-                    mods_locked: xm.locked,
-                });
-            }
-        }
+        let _ = self.cmd_tx.send(SessionCmd::KeyEvent {
+            wid,
+            renku_key,
+            renku_mods,
+            pressed,
+            utf8: utf8.to_owned(),
+        });
     }
 
     fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool) {
-        if let Ok(mut aw) = self.active_windows.lock() {
-            if active {
-                aw.insert(wid);
-            } else {
-                aw.remove(&wid);
-            }
-        }
-        self.sender.send(&GuiHostMsg::WindowConfigure {
-            window_id: wid,
+        let _ = self.cmd_tx.send(SessionCmd::Configure {
+            wid,
             width,
             height,
             active,
         });
-        if active {
-            // Sync host clipboard lazily when the user focuses a Linux window.
-            self.sync_host_clipboard(false);
-        }
     }
 
     fn on_close_requested(&self, wid: u32) -> bool {
-        let already_sent = self
-            .close_sent
-            .lock()
-            .map(|cs| cs.contains(&wid))
-            .unwrap_or(false);
-        let sent = self.sender.send(&GuiHostMsg::WindowClose { window_id: wid });
-        if !sent || already_sent {
-            if let Ok(mut ow) = self.open_windows.lock() {
-                ow.remove(&wid);
-            }
-            if let Ok(mut aw) = self.active_windows.lock() {
-                aw.remove(&wid);
-            }
-            if let Ok(mut cs) = self.close_sent.lock() {
-                cs.remove(&wid);
-            }
-            return true;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(SessionCmd::CloseRequested {
+                wid,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            reply_rx.recv().unwrap_or(true)
+        } else {
+            true
         }
-        if let Ok(mut cs) = self.close_sent.lock() {
-            cs.insert(wid);
-        }
-        false
     }
 
     fn on_keymap_changed(&self) {
-        self.sync_host_keymap(false);
+        let _ = self.cmd_tx.send(SessionCmd::SyncKeymap {
+            force: false,
+            reply: None,
+        });
     }
 
     fn on_clipboard_changed(&self) {
         // Only push background host clipboard changes when a Linux window is actively focused,
         // preventing passive clipboard snooping while the user works in native RenkuOS apps.
-        let focused = self
-            .active_windows
-            .lock()
-            .is_ok_and(|aw| !aw.is_empty());
-        if focused {
-            self.sync_host_clipboard(false);
-        }
+        let _ = self.cmd_tx.send(SessionCmd::SyncClipboard {
+            force: false,
+            only_if_focused: true,
+            reply: None,
+        });
     }
 }
 

@@ -7,8 +7,8 @@ use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -85,12 +85,56 @@ impl Write for AgentStream {
     }
 }
 
-type ClientWriter = Arc<Mutex<UnixStream>>;
-type SessionRouter = Arc<Mutex<HashMap<u32, ClientWriter>>>;
+type ClientTx = mpsc::Sender<Frame>;
+
+enum AgentWriteCmd {
+    Send(Frame),
+    Shutdown,
+}
+
+type AgentTx = mpsc::SyncSender<AgentWriteCmd>;
+
+fn spawn_agent_writer(mut stream: AgentStream) -> io::Result<AgentTx> {
+    let (tx, rx) = mpsc::sync_channel::<AgentWriteCmd>(256);
+    thread::Builder::new()
+        .name("rsld-agent-tx".to_string())
+        .spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    AgentWriteCmd::Send(frame) => {
+                        if write_frame(&mut stream, &frame).is_err() {
+                            break;
+                        }
+                    }
+                    AgentWriteCmd::Shutdown => {
+                        let _ = write_frame(&mut stream, &Frame::Shutdown);
+                        let _ = stream.shutdown(Shutdown::Both);
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
+fn spawn_client_writer(mut stream: UnixStream) -> io::Result<ClientTx> {
+    let (tx, rx) = mpsc::channel::<Frame>();
+    thread::Builder::new()
+        .name("rsld-client-tx".to_string())
+        .spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                if write_frame(&mut stream, &frame).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(tx)
+}
 
 struct ActiveVm {
+    vm_gen: u64,
     vm: Box<dyn RunningVm>,
-    agent_writer: Arc<Mutex<AgentStream>>,
+    agent_tx: AgentTx,
     agent_connected: Arc<AtomicBool>,
     reader_join: Option<JoinHandle<()>>,
     paused: bool,
@@ -105,23 +149,71 @@ struct IdleConfig {
     stop_timeout: Option<Duration>,
 }
 
-struct DaemonInner {
-    cfg: DaemonConfig,
-    idle_cfg: Mutex<IdleConfig>,
-    launcher: Arc<dyn VmLauncher>,
-    vm_state: Mutex<Option<ActiveVm>>,
-    router: SessionRouter,
-    next_session_id: AtomicU32,
-    idle_since: Mutex<Option<Instant>>,
-    resource_stats: Mutex<Option<(u16, u32, u32)>>,
-    balloon_reclaimed_mib: AtomicU32,
-    notifier: Option<Arc<dyn NotificationSink>>,
-    shutting_down_vm: AtomicBool,
-    stop: AtomicBool,
-    wake_tx: OwnedFd,
+enum DaemonCmd {
+    ShutdownVm {
+        reply: mpsc::SyncSender<()>,
+    },
+    VmControl {
+        action: VmControlAction,
+        reply: mpsc::SyncSender<Frame>,
+    },
+    ListRoutes {
+        reply: mpsc::SyncSender<Vec<rsl_proto::ActiveRouteInfo>>,
+    },
+    VmSetConfig {
+        config: VmConfigSnapshot,
+        restart_if_running: bool,
+        reply: mpsc::SyncSender<Frame>,
+    },
+    SwitchDistro {
+        name: String,
+        restart_if_running: bool,
+        reply: mpsc::SyncSender<Frame>,
+    },
+    OpenSession {
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: String,
+        pty: Option<rsl_proto::WinSize>,
+        client_tx: ClientTx,
+        reply: mpsc::SyncSender<Result<(u32, AgentTx), String>>,
+    },
+    ClientDisconnected {
+        sid: u32,
+    },
+    AgentSessionFrame {
+        sid: u32,
+        frame: Frame,
+        is_exit: bool,
+    },
+    AgentResourceStats {
+        cpu_pct_tenths: u16,
+        mem_used_mib: u32,
+        mem_total_mib: u32,
+    },
+    AgentDisconnected {
+        vm_gen: u64,
+    },
+    StopDaemon,
 }
 
-impl DaemonInner {
+struct DaemonActor {
+    cfg: DaemonConfig,
+    idle_cfg: IdleConfig,
+    launcher: Box<dyn VmLauncher>,
+    vm_state: Option<ActiveVm>,
+    next_vm_gen: u64,
+    router: HashMap<u32, ClientTx>,
+    next_session_id: u32,
+    idle_since: Option<Instant>,
+    resource_stats: Option<(u16, u32, u32)>,
+    balloon_reclaimed_mib: u32,
+    notifier: Option<Arc<dyn NotificationSink>>,
+    stopping: bool,
+    cmd_tx: mpsc::Sender<DaemonCmd>,
+}
+
+impl DaemonActor {
     fn emit_notify(&self, level: NotifyLevel, title: &str, body: impl AsRef<str>) {
         if let Some(ref sink) = self.notifier {
             sink.send(level, title, body.as_ref());
@@ -136,57 +228,34 @@ impl DaemonInner {
             name
         }
     }
-    fn wake(&self) {
-        let b = 1u8;
-        let _ = unsafe {
-            libc::write(
-                self.wake_tx.as_raw_fd(),
-                (&raw const b).cast::<libc::c_void>(),
-                1,
-            )
-        };
-    }
 
-    fn alloc_session_id(&self) -> u32 {
+    fn alloc_session_id(&mut self) -> u32 {
         loop {
-            let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let id = self.next_session_id;
+            self.next_session_id = self.next_session_id.wrapping_add(1);
             if id != 0 {
                 return id;
             }
         }
     }
 
-    fn mark_activity(&self) {
-        if let Ok(mut idle) = self.idle_since.lock() {
-            *idle = None;
-        }
-        if self.balloon_reclaimed_mib.swap(0, Ordering::AcqRel) > 0 {
+    fn mark_activity(&mut self) {
+        self.idle_since = None;
+        if self.balloon_reclaimed_mib > 0 {
+            self.balloon_reclaimed_mib = 0;
             self.launcher.set_balloon_target_mib(0);
         }
     }
 
-    fn check_mark_idle(&self) {
-        let empty = self.router.lock().is_ok_and(|r| r.is_empty());
-        if empty
-            && let Ok(mut idle) = self.idle_since.lock()
-            && idle.is_none()
-        {
-            *idle = Some(Instant::now());
-            self.wake();
+    fn check_mark_idle(&mut self) {
+        if self.router.is_empty() && self.idle_since.is_none() {
+            self.idle_since = Some(Instant::now());
         }
     }
 
     /// Ensure the Linux VM is booted and the persistent `rsl-agent` control stream is connected.
-    fn ensure_agent_writer(
-        self: &Arc<Self>,
-        notify_on_boot: bool,
-    ) -> anyhow::Result<Arc<Mutex<AgentStream>>> {
-        let mut guard = self
-            .vm_state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned vm_state lock"))?;
-
-        if let Some(active) = guard.as_mut() {
+    fn ensure_agent_tx(&mut self, notify_on_boot: bool) -> anyhow::Result<AgentTx> {
+        if let Some(active) = self.vm_state.as_mut() {
             if active.vm.is_alive() {
                 if active.paused {
                     active.vm.resume()?;
@@ -194,7 +263,7 @@ impl DaemonInner {
                     active.auto_paused_since = None;
                 }
                 if active.agent_connected.load(Ordering::Acquire) {
-                    return Ok(Arc::clone(&active.agent_writer));
+                    return Ok(active.agent_tx.clone());
                 }
                 // VM is still alive, but the control stream dropped: reconnect cleanly.
                 if let Some(j) = active.reader_join.take() {
@@ -205,32 +274,38 @@ impl DaemonInner {
                     connect_and_handshake(&endpoint, &mut *active.vm, self.cfg.boot_timeout)
                 {
                     let reader_stream = stream.try_clone()?;
-                    let agent_writer = Arc::new(Mutex::new(stream));
+                    let agent_tx = spawn_agent_writer(stream)?;
                     let connected = Arc::new(AtomicBool::new(true));
-                    let daemon_clone = Arc::clone(self);
                     let conn_clone = Arc::clone(&connected);
                     let sink = active.vm.port_sink();
                     let route_sink = active.vm.route_sink();
+                    let cmd_tx = self.cmd_tx.clone();
+                    let reserved_ports = self.launcher.reserved_ports();
+                    let active_distro = self.launcher.config_snapshot().active_distro;
+                    let vm_gen = active.vm_gen;
                     let reader_join = thread::Builder::new()
                         .name("rsld-agent-rx".to_string())
                         .spawn(move || {
                             run_agent_reader(
                                 reader_stream,
-                                daemon_clone,
+                                vm_gen,
+                                cmd_tx,
+                                reserved_ports,
+                                active_distro,
                                 conn_clone,
                                 sink,
                                 route_sink,
                             );
                         })?;
-                    active.agent_writer = Arc::clone(&agent_writer);
+                    active.agent_tx = agent_tx.clone();
                     active.agent_connected = connected;
                     active.reader_join = Some(reader_join);
                     self.mark_activity();
-                    return Ok(agent_writer);
+                    return Ok(agent_tx);
                 }
             }
             // Previous VM died or became unreachable; clean it up and re-launch.
-            if let Some(mut dead) = guard.take() {
+            if let Some(mut dead) = self.vm_state.take() {
                 dead.vm.kill();
                 if let Some(j) = dead.reader_join.take() {
                     let _ = j.join();
@@ -249,28 +324,41 @@ impl DaemonInner {
         };
 
         let reader_stream = stream.try_clone()?;
-        let agent_writer = Arc::new(Mutex::new(stream));
+        let agent_tx = spawn_agent_writer(stream)?;
         let agent_connected = Arc::new(AtomicBool::new(true));
-        let daemon_clone = Arc::clone(self);
         let conn_clone = Arc::clone(&agent_connected);
         let sink = vm.port_sink();
         let route_sink = vm.route_sink();
+        let cmd_tx = self.cmd_tx.clone();
+        let reserved_ports = self.launcher.reserved_ports();
+        let active_distro = self.launcher.config_snapshot().active_distro;
 
+        self.next_vm_gen = self.next_vm_gen.wrapping_add(1);
+        let vm_gen = self.next_vm_gen;
         let reader_join = thread::Builder::new()
             .name("rsld-agent-rx".to_string())
             .spawn(move || {
-                run_agent_reader(reader_stream, daemon_clone, conn_clone, sink, route_sink);
+                run_agent_reader(
+                    reader_stream,
+                    vm_gen,
+                    cmd_tx,
+                    reserved_ports,
+                    active_distro,
+                    conn_clone,
+                    sink,
+                    route_sink,
+                );
             })?;
 
-        *guard = Some(ActiveVm {
+        self.vm_state = Some(ActiveVm {
+            vm_gen,
             vm,
-            agent_writer: Arc::clone(&agent_writer),
+            agent_tx: agent_tx.clone(),
             agent_connected,
             reader_join: Some(reader_join),
             paused: false,
             auto_paused_since: None,
         });
-        drop(guard);
         self.mark_activity();
         if notify_on_boot {
             let cfg = self.launcher.config_snapshot();
@@ -288,58 +376,39 @@ impl DaemonInner {
                 ),
             );
         }
-        Ok(agent_writer)
+        Ok(agent_tx)
     }
 
-    fn current_idle_config(&self) -> IdleConfig {
-        self.idle_cfg.lock().map(|g| *g).unwrap_or(IdleConfig {
-            timeout: None,
-            policy: IdlePolicy::PauseThenStop,
-            stop_timeout: None,
-        })
-    }
-
-    fn vm_status_frame(&self, ok: bool, message: impl Into<String>) -> Frame {
-        let state = match self.vm_state.lock() {
-            Ok(mut guard) => {
-                if let Some(active) = guard.as_mut() {
-                    if active.vm.is_alive() {
-                        if active.paused {
-                            VmRunState::Paused
-                        } else {
-                            VmRunState::Running
-                        }
-                    } else {
-                        if let Some(mut dead) = guard.take() {
-                            dead.vm.kill();
-                            if let Some(j) = dead.reader_join.take() {
-                                let _ = j.join();
-                            }
-                        }
-                        VmRunState::Stopped
-                    }
+    fn vm_status_frame(&mut self, ok: bool, message: impl Into<String>) -> Frame {
+        let state = if let Some(active) = self.vm_state.as_mut() {
+            if active.vm.is_alive() {
+                if active.paused {
+                    VmRunState::Paused
                 } else {
-                    VmRunState::Stopped
+                    VmRunState::Running
                 }
+            } else {
+                if let Some(mut dead) = self.vm_state.take() {
+                    dead.vm.kill();
+                    if let Some(j) = dead.reader_join.take() {
+                        let _ = j.join();
+                    }
+                }
+                VmRunState::Stopped
             }
-            Err(_) => VmRunState::Stopped,
+        } else {
+            VmRunState::Stopped
         };
-        let active_sessions = self
-            .router
-            .lock()
-            .map(|r| r.len() as u32)
-            .unwrap_or(0);
+        let active_sessions = self.router.len() as u32;
         let mut config = self.launcher.config_snapshot();
-        let ic = self.current_idle_config();
+        let ic = self.idle_cfg;
         config.idle_timeout_secs = ic.timeout.map_or(0, |d| d.as_secs());
         config.idle_policy = ic.policy;
         config.idle_stop_timeout_secs = ic.stop_timeout.map_or(0, |d| d.as_secs());
         let message = message.into();
         let msg_str = if message.is_empty() && state == VmRunState::Running {
-            if let Ok(g) = self.resource_stats.lock()
-                && let Some((cpu_tenths, used_mib, total_mib)) = *g
-            {
-                let reclaimed = self.balloon_reclaimed_mib.load(Ordering::Acquire);
+            if let Some((cpu_tenths, used_mib, total_mib)) = self.resource_stats {
+                let reclaimed = self.balloon_reclaimed_mib;
                 if reclaimed > 0 {
                     format!(
                         "CPU {}.{}% · RAM {} / {} MiB (reclaimed {} MiB)",
@@ -373,12 +442,8 @@ impl DaemonInner {
         }
     }
 
-    fn pause_vm(&self) -> anyhow::Result<()> {
-        let mut guard = self
-            .vm_state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned vm_state lock"))?;
-        let Some(active) = guard.as_mut() else {
+    fn pause_vm(&mut self) -> anyhow::Result<()> {
+        let Some(active) = self.vm_state.as_mut() else {
             anyhow::bail!("VM is not running");
         };
         if !active.vm.is_alive() {
@@ -393,18 +458,11 @@ impl DaemonInner {
         Ok(())
     }
 
-    fn auto_pause_vm(&self) -> bool {
-        let Ok(mut guard) = self.vm_state.lock() else {
-            return false;
-        };
-        // Re-check session activity under `vm_state` (strict lock order: vm_state -> router -> idle_since)
-        // so an in-flight `OpenSession` cannot race with auto-pause and hang on a SIGSTOP'd VM.
-        let still_idle = self.router.lock().is_ok_and(|r| r.is_empty())
-            && self.idle_since.lock().is_ok_and(|i| i.is_some());
-        if !still_idle {
+    fn auto_pause_vm(&mut self) -> bool {
+        if !self.router.is_empty() || self.idle_since.is_none() {
             return false;
         }
-        let Some(active) = guard.as_mut() else {
+        let Some(active) = self.vm_state.as_mut() else {
             return false;
         };
         if !active.vm.is_alive() || active.paused {
@@ -418,12 +476,8 @@ impl DaemonInner {
         true
     }
 
-    fn resume_vm(&self) -> anyhow::Result<()> {
-        let mut guard = self
-            .vm_state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned vm_state lock"))?;
-        let Some(active) = guard.as_mut() else {
+    fn resume_vm(&mut self) -> anyhow::Result<()> {
+        let Some(active) = self.vm_state.as_mut() else {
             anyhow::bail!("VM is not running");
         };
         if !active.vm.is_alive() {
@@ -438,10 +492,10 @@ impl DaemonInner {
         Ok(())
     }
 
-    fn handle_vm_control(self: &Arc<Self>, action: VmControlAction) -> Frame {
+    fn handle_vm_control(&mut self, action: VmControlAction) -> Frame {
         match action {
             VmControlAction::Status => self.vm_status_frame(true, ""),
-            VmControlAction::Start => match self.ensure_agent_writer(true) {
+            VmControlAction::Start => match self.ensure_agent_tx(true) {
                 Ok(_) => self.vm_status_frame(true, "VM started"),
                 Err(e) => {
                     let distro = self.distro_label();
@@ -490,7 +544,7 @@ impl DaemonInner {
             },
             VmControlAction::Restart => {
                 self.shutdown_vm();
-                match self.ensure_agent_writer(false) {
+                match self.ensure_agent_tx(false) {
                     Ok(_) => {
                         let cfg = self.launcher.config_snapshot();
                         let distro = self.distro_label();
@@ -519,29 +573,23 @@ impl DaemonInner {
     }
 
     fn handle_vm_set_config(
-        self: &Arc<Self>,
+        &mut self,
         cfg: &VmConfigSnapshot,
         restart_if_running: bool,
     ) -> Frame {
         if let Err(e) = self.launcher.update_config(cfg) {
             return self.vm_status_frame(false, e.to_string());
         }
-        if let Ok(mut ic) = self.idle_cfg.lock() {
-            ic.timeout = (cfg.idle_timeout_secs > 0)
-                .then(|| Duration::from_secs(cfg.idle_timeout_secs));
-            ic.policy = cfg.idle_policy;
-            ic.stop_timeout = (cfg.idle_stop_timeout_secs > 0)
-                .then(|| Duration::from_secs(cfg.idle_stop_timeout_secs));
-        }
-        self.wake();
+        self.idle_cfg.timeout = (cfg.idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(cfg.idle_timeout_secs));
+        self.idle_cfg.policy = cfg.idle_policy;
+        self.idle_cfg.stop_timeout = (cfg.idle_stop_timeout_secs > 0)
+            .then(|| Duration::from_secs(cfg.idle_stop_timeout_secs));
 
-        let was_running = self
-            .vm_state
-            .lock()
-            .is_ok_and(|mut g| g.as_mut().is_some_and(|a| a.vm.is_alive()));
+        let was_running = self.vm_state.as_mut().is_some_and(|a| a.vm.is_alive());
         if restart_if_running && was_running {
             self.shutdown_vm();
-            match self.ensure_agent_writer(false) {
+            match self.ensure_agent_tx(false) {
                 Ok(_) => {
                     let distro = self.distro_label();
                     self.emit_notify(
@@ -576,7 +624,7 @@ impl DaemonInner {
         }
     }
 
-    fn handle_switch_distro(self: &Arc<Self>, name: &str, restart_if_running: bool) -> Frame {
+    fn handle_switch_distro(&mut self, name: &str, restart_if_running: bool) -> Frame {
         let current = self.launcher.config_snapshot();
         if current.active_distro == name {
             return self.vm_status_frame(true, format!("Already using distro '{name}'"));
@@ -585,10 +633,7 @@ impl DaemonInner {
         if let Err(e) = self.launcher.validate_distro(name) {
             return self.vm_status_frame(false, e.to_string());
         }
-        let was_running = self
-            .vm_state
-            .lock()
-            .is_ok_and(|mut g| g.as_mut().is_some_and(|a| a.vm.is_alive()));
+        let was_running = self.vm_state.as_mut().is_some_and(|a| a.vm.is_alive());
         if was_running {
             self.shutdown_vm();
         }
@@ -596,16 +641,13 @@ impl DaemonInner {
             Ok(idle) => idle,
             Err(e) => return self.vm_status_frame(false, e.to_string()),
         };
-        if let Ok(mut ic) = self.idle_cfg.lock() {
-            ic.timeout = (new_idle.idle_timeout_secs > 0)
-                .then(|| Duration::from_secs(new_idle.idle_timeout_secs));
-            ic.policy = new_idle.idle_policy;
-            ic.stop_timeout = (new_idle.idle_stop_timeout_secs > 0)
-                .then(|| Duration::from_secs(new_idle.idle_stop_timeout_secs));
-        }
-        self.wake();
+        self.idle_cfg.timeout = (new_idle.idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(new_idle.idle_timeout_secs));
+        self.idle_cfg.policy = new_idle.idle_policy;
+        self.idle_cfg.stop_timeout = (new_idle.idle_stop_timeout_secs > 0)
+            .then(|| Duration::from_secs(new_idle.idle_stop_timeout_secs));
         if was_running && restart_if_running {
-            match self.ensure_agent_writer(false) {
+            match self.ensure_agent_tx(false) {
                 Ok(_) => {
                     self.emit_notify(
                         NotifyLevel::Information,
@@ -636,28 +678,18 @@ impl DaemonInner {
         }
     }
 
-    fn shutdown_vm(&self) -> bool {
-        self.shutting_down_vm.store(true, Ordering::Release);
-        if let Ok(mut rs) = self.resource_stats.lock() {
-            *rs = None;
-        }
-        self.balloon_reclaimed_mib.store(0, Ordering::Release);
+    fn shutdown_vm(&mut self) -> bool {
+        self.resource_stats = None;
+        self.balloon_reclaimed_mib = 0;
         let mut was_active = false;
-        // Hold `vm_state` across the entire teardown so a concurrent `ensure_agent_writer()`
-        // cannot launch a new `vmm-cli` before the old one exits and releases `host_agent_port`.
-        if let Ok(mut guard) = self.vm_state.lock()
-            && let Some(mut active) = guard.take()
-        {
+        if let Some(mut active) = self.vm_state.take() {
             was_active = true;
             if active.paused {
                 let _ = active.vm.resume();
                 active.paused = false;
                 active.auto_paused_since = None;
             }
-            if let Ok(mut w) = active.agent_writer.lock() {
-                let _ = write_frame(&mut *w, &Frame::Shutdown);
-                let _ = w.shutdown(Shutdown::Both);
-            }
+            let _ = active.agent_tx.try_send(AgentWriteCmd::Shutdown);
             active.vm.wait_exit(SHUTDOWN_GRACE);
             if active.vm.is_alive() {
                 active.vm.kill();
@@ -667,43 +699,31 @@ impl DaemonInner {
             }
         }
         // Fail any lingering routed sessions cleanly.
-        if let Ok(mut map) = self.router.lock() {
-            for (_, client) in map.drain() {
-                if let Ok(mut cw) = client.lock() {
-                    let _ = write_frame(&mut *cw, &Frame::Exit { id: 1, code: 1 });
-                }
-            }
+        for (_, client_tx) in self.router.drain() {
+            let _ = client_tx.send(Frame::Exit { id: 1, code: 1 });
         }
-        if let Ok(mut idle) = self.idle_since.lock() {
-            *idle = None;
-        }
-        self.shutting_down_vm.store(false, Ordering::Release);
+        self.idle_since = None;
         was_active
     }
 
-    fn maybe_handle_idle(&self) {
-        let ic = self.current_idle_config();
+    fn maybe_handle_idle(&mut self) {
+        let ic = self.idle_cfg;
         let Some(timeout) = ic.timeout else {
             return;
         };
-        let empty = self.router.lock().is_ok_and(|r| r.is_empty());
-        if !empty {
+        if !self.router.is_empty() {
             return;
         }
-        let vm_pause_state = self
+        let Some((is_paused, auto_paused_since)) = self
             .vm_state
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| (a.paused, a.auto_paused_since)));
-        let Some((is_paused, auto_paused_since)) = vm_pause_state else {
+            .as_ref()
+            .map(|a| (a.paused, a.auto_paused_since))
+        else {
             return;
         };
 
         if !is_paused {
-            let expired = self
-                .idle_since
-                .lock()
-                .is_ok_and(|idle| idle.is_some_and(|t| t.elapsed() >= timeout));
+            let expired = self.idle_since.is_some_and(|t| t.elapsed() >= timeout);
             if !expired {
                 return;
             }
@@ -748,39 +768,196 @@ impl DaemonInner {
         }
     }
 
-    fn next_poll_timeout_ms(&self) -> libc::c_int {
-        let ic = self.current_idle_config();
-        let Some(timeout) = ic.timeout else {
-            return -1;
-        };
-        let empty = self.router.lock().is_ok_and(|r| r.is_empty());
-        if !empty {
-            return -1;
+    fn next_idle_timeout(&self) -> Option<Duration> {
+        let ic = self.idle_cfg;
+        let timeout = ic.timeout?;
+        if !self.router.is_empty() {
+            return None;
         }
-        let vm_pause_state = self
+        let (is_paused, auto_paused_since) = self
             .vm_state
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| (a.paused, a.auto_paused_since)));
-        let Some((is_paused, auto_paused_since)) = vm_pause_state else {
-            return -1;
-        };
+            .as_ref()
+            .map(|a| (a.paused, a.auto_paused_since))?;
 
         if !is_paused {
-            if let Ok(idle) = self.idle_since.lock()
-                && let Some(since) = *idle
-            {
-                let rem = timeout.saturating_sub(since.elapsed());
-                return rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-            }
+            let since = self.idle_since?;
+            Some(timeout.saturating_sub(since.elapsed()).max(Duration::from_millis(1)))
         } else if let Some(paused_since) = auto_paused_since
             && ic.policy == IdlePolicy::PauseThenStop
             && let Some(stop_timeout) = ic.stop_timeout
         {
-            let rem = stop_timeout.saturating_sub(paused_since.elapsed());
-            return rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            Some(
+                stop_timeout
+                    .saturating_sub(paused_since.elapsed())
+                    .max(Duration::from_millis(1)),
+            )
+        } else {
+            None
         }
-        -1
+    }
+
+    fn run(mut self, cmd_rx: mpsc::Receiver<DaemonCmd>) {
+        loop {
+            self.maybe_handle_idle();
+            let cmd = match self.next_idle_timeout() {
+                Some(dur) => match cmd_rx.recv_timeout(dur) {
+                    Ok(c) => c,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                None => match cmd_rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                },
+            };
+
+            match cmd {
+                DaemonCmd::ShutdownVm { reply } => {
+                    if self.shutdown_vm() {
+                        let distro = self.distro_label();
+                        self.emit_notify(
+                            NotifyLevel::Information,
+                            "Linux VM Stopped",
+                            format!("{distro} shut down cleanly."),
+                        );
+                    }
+                    let _ = reply.send(());
+                }
+                DaemonCmd::VmControl { action, reply } => {
+                    let resp = self.handle_vm_control(action);
+                    let _ = reply.send(resp);
+                }
+                DaemonCmd::ListRoutes { reply } => {
+                    let routes = self
+                        .vm_state
+                        .as_ref()
+                        .and_then(|a| a.vm.route_sink())
+                        .map(|rs| rs.snapshot_routes())
+                        .unwrap_or_default();
+                    let _ = reply.send(routes);
+                }
+                DaemonCmd::VmSetConfig {
+                    config,
+                    restart_if_running,
+                    reply,
+                } => {
+                    let resp = self.handle_vm_set_config(&config, restart_if_running);
+                    let _ = reply.send(resp);
+                }
+                DaemonCmd::SwitchDistro {
+                    name,
+                    restart_if_running,
+                    reply,
+                } => {
+                    let resp = self.handle_switch_distro(&name, restart_if_running);
+                    let _ = reply.send(resp);
+                }
+                DaemonCmd::OpenSession {
+                    argv,
+                    env,
+                    cwd,
+                    pty,
+                    client_tx,
+                    reply,
+                } => {
+                    self.mark_activity();
+                    match self.ensure_agent_tx(true) {
+                        Ok(agent_tx) => {
+                            let sid = self.alloc_session_id();
+                            self.router.insert(sid, client_tx);
+                            let fwd = Frame::OpenSession {
+                                id: sid,
+                                argv,
+                                env,
+                                cwd,
+                                pty,
+                            };
+                            if agent_tx.send(AgentWriteCmd::Send(fwd)).is_err() {
+                                self.router.remove(&sid);
+                                let _ = reply.send(Err("agent writer closed".to_string()));
+                            } else {
+                                let _ = reply.send(Ok((sid, agent_tx)));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e.to_string()));
+                        }
+                    }
+                }
+                DaemonCmd::ClientDisconnected { sid } => {
+                    if self.router.remove(&sid).is_some() {
+                        if let Some(active) = self.vm_state.as_ref() {
+                            let _ = active.agent_tx.try_send(AgentWriteCmd::Send(Frame::Signal {
+                                id: sid,
+                                sig: libc::SIGHUP,
+                            }));
+                        }
+                        self.check_mark_idle();
+                    }
+                }
+                DaemonCmd::AgentSessionFrame {
+                    sid,
+                    frame,
+                    is_exit,
+                } => {
+                    let client_opt = if is_exit {
+                        self.router.remove(&sid)
+                    } else {
+                        self.router.get(&sid).cloned()
+                    };
+                    if let Some(client_tx) = client_opt {
+                        let _ = client_tx.send(frame);
+                    }
+                    if is_exit {
+                        self.check_mark_idle();
+                    }
+                }
+                DaemonCmd::AgentResourceStats {
+                    cpu_pct_tenths,
+                    mem_used_mib,
+                    mem_total_mib,
+                } => {
+                    self.resource_stats = Some((cpu_pct_tenths, mem_used_mib, mem_total_mib));
+                    let is_idle_long = self.router.is_empty()
+                        && self
+                            .idle_since
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(20));
+                    if is_idle_long && self.launcher.config_snapshot().enable_balloon {
+                        let reclaim = mem_total_mib
+                            .saturating_sub(mem_used_mib)
+                            .saturating_sub(256)
+                            .min(mem_total_mib / 2);
+                        if reclaim >= 64 && self.balloon_reclaimed_mib != reclaim {
+                            self.launcher.set_balloon_target_mib(reclaim);
+                            self.balloon_reclaimed_mib = reclaim;
+                        }
+                    }
+                }
+                DaemonCmd::AgentDisconnected { vm_gen } => {
+                    let is_current_vm = self
+                        .vm_state
+                        .as_ref()
+                        .is_some_and(|active| active.vm_gen == vm_gen);
+                    if is_current_vm && !self.stopping {
+                        let distro = self.distro_label();
+                        self.emit_notify(
+                            NotifyLevel::Error,
+                            "Linux VM Stopped Unexpectedly",
+                            format!("{distro} agent connection closed unexpectedly."),
+                        );
+                        for (_, client_tx) in self.router.drain() {
+                            let _ = client_tx.send(Frame::Exit { id: 1, code: 1 });
+                        }
+                    }
+                }
+                DaemonCmd::StopDaemon => {
+                    self.stopping = true;
+                    self.shutdown_vm();
+                    self.launcher.stop_persistent_gui();
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -870,9 +1047,13 @@ fn connect_and_handshake(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_agent_reader(
     mut reader: AgentStream,
-    daemon: Arc<DaemonInner>,
+    vm_gen: u64,
+    cmd_tx: mpsc::Sender<DaemonCmd>,
+    reserved_ports: Vec<u16>,
+    active_distro: String,
     agent_connected: Arc<AtomicBool>,
     port_sink: Option<Arc<dyn PortForwardSink>>,
     route_sink: Option<Arc<dyn RouteSink>>,
@@ -887,14 +1068,13 @@ fn run_agent_reader(
             Frame::Exit { id, code } => (id, Frame::Exit { id: 1, code }, true),
             Frame::PortUpdate { added, removed } => {
                 if let Some(sink) = port_sink.as_ref() {
-                    let reserved = daemon.launcher.reserved_ports();
                     let safe_added: Vec<u16> = added
                         .into_iter()
-                        .filter(|p| *p >= MIN_FORWARDABLE_PORT && !reserved.contains(p))
+                        .filter(|p| *p >= MIN_FORWARDABLE_PORT && !reserved_ports.contains(p))
                         .collect();
                     let safe_removed: Vec<u16> = removed
                         .into_iter()
-                        .filter(|p| *p >= MIN_FORWARDABLE_PORT && !reserved.contains(p))
+                        .filter(|p| *p >= MIN_FORWARDABLE_PORT && !reserved_ports.contains(p))
                         .collect();
                     if !safe_added.is_empty() || !safe_removed.is_empty() {
                         sink.update_ports(&safe_added, &safe_removed);
@@ -904,8 +1084,7 @@ fn run_agent_reader(
             }
             Frame::RoutesUpdate { routes } => {
                 if let Some(rsink) = route_sink.as_ref() {
-                    let distro = daemon.launcher.config_snapshot().active_distro;
-                    rsink.update_routes(&distro, &routes);
+                    rsink.update_routes(&active_distro, &routes);
                 }
                 continue;
             }
@@ -914,157 +1093,120 @@ fn run_agent_reader(
                 mem_used_mib,
                 mem_total_mib,
             } => {
-                if let Ok(mut rs) = daemon.resource_stats.lock() {
-                    *rs = Some((cpu_pct_tenths, mem_used_mib, mem_total_mib));
-                }
-                // Automatic idle memory reclamation: when the VM has 0 active sessions for >= 20s
-                // and VirtIO-Balloon is enabled, reclaim unused page cache (keeping >= 256 MiB headroom).
-                let is_idle_long = daemon.router.lock().is_ok_and(|r| r.is_empty())
-                    && daemon
-                        .idle_since
-                        .lock()
-                        .is_ok_and(|i| i.is_some_and(|t| t.elapsed() >= Duration::from_secs(20)));
-                if is_idle_long && daemon.launcher.config_snapshot().enable_balloon {
-                    let reclaim = mem_total_mib
-                        .saturating_sub(mem_used_mib)
-                        .saturating_sub(256)
-                        .min(mem_total_mib / 2);
-                    if reclaim >= 64
-                        && daemon.balloon_reclaimed_mib.load(Ordering::Acquire) != reclaim
-                    {
-                        daemon.launcher.set_balloon_target_mib(reclaim);
-                        daemon
-                            .balloon_reclaimed_mib
-                            .store(reclaim, Ordering::Release);
-                    }
-                }
+                let _ = cmd_tx.send(DaemonCmd::AgentResourceStats {
+                    cpu_pct_tenths,
+                    mem_used_mib,
+                    mem_total_mib,
+                });
                 continue;
             }
             Frame::Pong => continue,
             _ => continue,
         };
 
-        let client_opt = if is_exit {
-            daemon.router.lock().ok().and_then(|mut r| r.remove(&sid))
-        } else {
-            daemon.router.lock().ok().and_then(|r| r.get(&sid).cloned())
-        };
-
-        if let Some(client) = client_opt
-            && let Ok(mut cw) = client.lock()
-        {
-            let _ = write_frame(&mut *cw, &rewritten);
-        }
-
-        if is_exit {
-            daemon.check_mark_idle();
-        }
+        let _ = cmd_tx.send(DaemonCmd::AgentSessionFrame {
+            sid,
+            frame: rewritten,
+            is_exit,
+        });
     }
 
     agent_connected.store(false, Ordering::Release);
     if let Some(rsink) = route_sink.as_ref() {
         rsink.clear_routes();
     }
-
-    if !daemon.shutting_down_vm.load(Ordering::Acquire) && !daemon.stop.load(Ordering::Acquire) {
-        let distro = daemon.distro_label();
-        daemon.emit_notify(
-            NotifyLevel::Error,
-            "Linux VM Stopped Unexpectedly",
-            format!("{distro} agent connection closed unexpectedly."),
-        );
-    }
-
-    // Agent disconnected: notify any still-attached clients with exit code 1.
-    if let Ok(mut map) = daemon.router.lock() {
-        for (_, client) in map.drain() {
-            if let Ok(mut cw) = client.lock() {
-                let _ = write_frame(&mut *cw, &Frame::Exit { id: 1, code: 1 });
-            }
-        }
-    }
+    let _ = cmd_tx.send(DaemonCmd::AgentDisconnected { vm_gen });
 }
 
-fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
+fn handle_client(mut reader: UnixStream, cmd_tx: mpsc::Sender<DaemonCmd>) {
     let Ok(writer_clone) = reader.try_clone() else {
         return;
     };
-    let client_writer: ClientWriter = Arc::new(Mutex::new(writer_clone));
+    let Ok(client_tx) = spawn_client_writer(writer_clone) else {
+        return;
+    };
 
     // Handshake with `rsl` client
     match read_frame(&mut reader) {
         Ok(Some(Frame::Hello { version })) if version == PROTOCOL_VERSION => {
-            if let Ok(mut w) = client_writer.lock() {
-                let _ = write_frame(
-                    &mut *w,
-                    &Frame::HelloAck {
-                        version: PROTOCOL_VERSION,
-                        ok: true,
-                    },
-                );
-            }
+            let _ = client_tx.send(Frame::HelloAck {
+                version: PROTOCOL_VERSION,
+                ok: true,
+            });
         }
         _ => return,
     }
 
     let mut owned_sid: Option<u32> = None;
-    let mut agent_writer_opt: Option<Arc<Mutex<AgentStream>>> = None;
+    let mut agent_tx_opt: Option<AgentTx> = None;
 
     while let Ok(Some(frame)) = read_frame(&mut reader) {
         match frame {
             Frame::Ping => {
-                if let Ok(mut w) = client_writer.lock() {
-                    let _ = write_frame(&mut *w, &Frame::Pong);
-                }
+                let _ = client_tx.send(Frame::Pong);
             }
             Frame::Shutdown => {
-                if daemon.shutdown_vm() {
-                    let distro = daemon.distro_label();
-                    daemon.emit_notify(
-                        NotifyLevel::Information,
-                        "Linux VM Stopped",
-                        format!("{distro} shut down cleanly."),
-                    );
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if cmd_tx.send(DaemonCmd::ShutdownVm { reply: reply_tx }).is_ok() {
+                    let _ = reply_rx.recv();
                 }
-                if let Ok(mut w) = client_writer.lock() {
-                    let _ = write_frame(&mut *w, &Frame::Pong);
-                }
+                let _ = client_tx.send(Frame::Pong);
                 break;
             }
             Frame::VmControl { action } => {
-                let resp = daemon.handle_vm_control(action);
-                if let Ok(mut w) = client_writer.lock() {
-                    let _ = write_frame(&mut *w, &resp);
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if cmd_tx
+                    .send(DaemonCmd::VmControl {
+                        action,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                    && let Ok(resp) = reply_rx.recv()
+                {
+                    let _ = client_tx.send(resp);
                 }
             }
             Frame::ListRoutes => {
-                let routes = daemon
-                    .vm_state
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().and_then(|a| a.vm.route_sink()))
-                    .map(|rs| rs.snapshot_routes())
-                    .unwrap_or_default();
-                if let Ok(mut w) = client_writer.lock() {
-                    let _ = write_frame(&mut *w, &Frame::RoutesList { routes });
-                }
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                let routes = if cmd_tx.send(DaemonCmd::ListRoutes { reply: reply_tx }).is_ok() {
+                    reply_rx.recv().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let _ = client_tx.send(Frame::RoutesList { routes });
             }
             Frame::VmSetConfig {
                 config,
                 restart_if_running,
             } => {
-                let resp = daemon.handle_vm_set_config(&config, restart_if_running);
-                if let Ok(mut w) = client_writer.lock() {
-                    let _ = write_frame(&mut *w, &resp);
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if cmd_tx
+                    .send(DaemonCmd::VmSetConfig {
+                        config,
+                        restart_if_running,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                    && let Ok(resp) = reply_rx.recv()
+                {
+                    let _ = client_tx.send(resp);
                 }
             }
             Frame::SwitchDistro {
                 name,
                 restart_if_running,
             } => {
-                let resp = daemon.handle_switch_distro(&name, restart_if_running);
-                if let Ok(mut w) = client_writer.lock() {
-                    let _ = write_frame(&mut *w, &resp);
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if cmd_tx
+                    .send(DaemonCmd::SwitchDistro {
+                        name,
+                        restart_if_running,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                    && let Ok(resp) = reply_rx.recv()
+                {
+                    let _ = client_tx.send(resp);
                 }
             }
             Frame::OpenSession {
@@ -1075,89 +1217,72 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
                 ..
             } => {
                 if owned_sid.is_some() {
-                    if let Ok(mut w) = client_writer.lock() {
-                        let _ = write_frame(
-                            &mut *w,
-                            &Frame::SessionOpened {
-                                id: 1,
-                                ok: false,
-                                error: "session already open on this client connection".to_string(),
-                            },
-                        );
-                    }
+                    let _ = client_tx.send(Frame::SessionOpened {
+                        id: 1,
+                        ok: false,
+                        error: "session already open on this client connection".to_string(),
+                    });
                     continue;
                 }
-                daemon.mark_activity();
-                match daemon.ensure_agent_writer(true) {
-                    Ok(aw) => {
-                        let sid = daemon.alloc_session_id();
-                        if let Ok(mut router) = daemon.router.lock() {
-                            router.insert(sid, Arc::clone(&client_writer));
-                        }
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if cmd_tx
+                    .send(DaemonCmd::OpenSession {
+                        argv,
+                        env,
+                        cwd,
+                        pty,
+                        client_tx: client_tx.clone(),
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    let _ = client_tx.send(Frame::SessionOpened {
+                        id: 1,
+                        ok: false,
+                        error: "daemon stopped".to_string(),
+                    });
+                    break;
+                }
+                match reply_rx.recv() {
+                    Ok(Ok((sid, agent_tx))) => {
                         owned_sid = Some(sid);
-                        agent_writer_opt = Some(Arc::clone(&aw));
-                        let fwd = Frame::OpenSession {
-                            id: sid,
-                            argv,
-                            env,
-                            cwd,
-                            pty,
-                        };
-                        let send_res = aw
-                            .lock()
-                            .map_err(|_| io::Error::other("poisoned agent lock"))
-                            .and_then(|mut w| write_frame(&mut *w, &fwd));
-                        if let Err(e) = send_res {
-                            if let Ok(mut router) = daemon.router.lock() {
-                                router.remove(&sid);
-                            }
-                            if let Ok(mut w) = client_writer.lock() {
-                                let _ = write_frame(
-                                    &mut *w,
-                                    &Frame::SessionOpened {
-                                        id: 1,
-                                        ok: false,
-                                        error: e.to_string(),
-                                    },
-                                );
-                            }
-                            break;
-                        }
+                        agent_tx_opt = Some(agent_tx);
                     }
-                    Err(e) => {
-                        if let Ok(mut w) = client_writer.lock() {
-                            let _ = write_frame(
-                                &mut *w,
-                                &Frame::SessionOpened {
-                                    id: 1,
-                                    ok: false,
-                                    error: e.to_string(),
-                                },
-                            );
-                        }
+                    Ok(Err(err)) => {
+                        let _ = client_tx.send(Frame::SessionOpened {
+                            id: 1,
+                            ok: false,
+                            error: err,
+                        });
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = client_tx.send(Frame::SessionOpened {
+                            id: 1,
+                            ok: false,
+                            error: "daemon stopped".to_string(),
+                        });
                         break;
                     }
                 }
             }
             Frame::Stdin { data, .. } => {
-                if let (Some(sid), Some(aw)) = (owned_sid, agent_writer_opt.as_ref())
-                    && let Ok(mut w) = aw.lock()
-                {
-                    let _ = write_frame(&mut *w, &Frame::Stdin { id: sid, data });
+                if let (Some(sid), Some(atx)) = (owned_sid, agent_tx_opt.as_ref()) {
+                    let _ = atx.send(AgentWriteCmd::Send(Frame::Stdin { id: sid, data }));
                 }
             }
             Frame::Resize { rows, cols, .. } => {
-                if let (Some(sid), Some(aw)) = (owned_sid, agent_writer_opt.as_ref())
-                    && let Ok(mut w) = aw.lock()
-                {
-                    let _ = write_frame(&mut *w, &Frame::Resize { id: sid, rows, cols });
+                if let (Some(sid), Some(atx)) = (owned_sid, agent_tx_opt.as_ref()) {
+                    let _ = atx.send(AgentWriteCmd::Send(Frame::Resize {
+                        id: sid,
+                        rows,
+                        cols,
+                    }));
                 }
             }
             Frame::Signal { sig, .. } => {
-                if let (Some(sid), Some(aw)) = (owned_sid, agent_writer_opt.as_ref())
-                    && let Ok(mut w) = aw.lock()
-                {
-                    let _ = write_frame(&mut *w, &Frame::Signal { id: sid, sig });
+                if let (Some(sid), Some(atx)) = (owned_sid, agent_tx_opt.as_ref()) {
+                    let _ = atx.send(AgentWriteCmd::Send(Frame::Signal { id: sid, sig }));
                 }
             }
             _ => {}
@@ -1166,26 +1291,7 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
 
     // If the client dropped while its session was still active, clean up and signal the child.
     if let Some(sid) = owned_sid {
-        let was_active = daemon
-            .router
-            .lock()
-            .ok()
-            .and_then(|mut r| r.remove(&sid))
-            .is_some();
-        if was_active {
-            if let Some(aw) = agent_writer_opt.as_ref()
-                && let Ok(mut w) = aw.lock()
-            {
-                let _ = write_frame(
-                    &mut *w,
-                    &Frame::Signal {
-                        id: sid,
-                        sig: libc::SIGHUP,
-                    },
-                );
-            }
-            daemon.check_mark_idle();
-        }
+        let _ = cmd_tx.send(DaemonCmd::ClientDisconnected { sid });
     }
 }
 
@@ -1209,19 +1315,22 @@ fn set_nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
 
 /// Running `rsld` background daemon instance.
 pub struct RslDaemon {
-    inner: Arc<DaemonInner>,
+    cmd_tx: mpsc::Sender<DaemonCmd>,
+    stop: Arc<AtomicBool>,
+    wake_tx: OwnedFd,
     socket_path: PathBuf,
     accept_join: Option<JoinHandle<()>>,
+    supervisor_join: Option<JoinHandle<()>>,
 }
 
 impl RslDaemon {
-    pub fn start(cfg: DaemonConfig, launcher: Arc<dyn VmLauncher>) -> anyhow::Result<Self> {
+    pub fn start(cfg: DaemonConfig, launcher: Box<dyn VmLauncher>) -> anyhow::Result<Self> {
         Self::start_with_notifier(cfg, launcher, None)
     }
 
     pub fn start_with_notifier(
         cfg: DaemonConfig,
-        launcher: Arc<dyn VmLauncher>,
+        mut launcher: Box<dyn VmLauncher>,
         notifier: Option<Arc<dyn NotificationSink>>,
     ) -> anyhow::Result<Self> {
         let listener = rsl_proto::bind_private_unix_listener(&cfg.socket_path).map_err(|e| {
@@ -1246,43 +1355,54 @@ impl RslDaemon {
         set_nonblocking_cloexec(wake_tx.as_raw_fd())?;
 
         let socket_path = cfg.socket_path.clone();
+        // Launch persistent GUI renderer & Deskbar tray (if --gui enabled) now that socket is bound.
+        if let Err(e) = launcher.start_persistent_gui(&socket_path) {
+            eprintln!("rsld warning: persistent GUI launch failed: {e}");
+        }
+
         let initial_idle_cfg = IdleConfig {
             timeout: cfg.idle_timeout,
             policy: cfg.idle_policy,
             stop_timeout: cfg.idle_stop_timeout,
         };
-        let inner = Arc::new(DaemonInner {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCmd>();
+        let actor = DaemonActor {
             cfg,
-            idle_cfg: Mutex::new(initial_idle_cfg),
+            idle_cfg: initial_idle_cfg,
             launcher,
-            vm_state: Mutex::new(None),
-            router: Arc::new(Mutex::new(HashMap::new())),
-            next_session_id: AtomicU32::new(1),
-            idle_since: Mutex::new(None),
-            resource_stats: Mutex::new(None),
-            balloon_reclaimed_mib: AtomicU32::new(0),
+            vm_state: None,
+            next_vm_gen: 0,
+            router: HashMap::new(),
+            next_session_id: 1,
+            idle_since: None,
+            resource_stats: None,
+            balloon_reclaimed_mib: 0,
             notifier,
-            shutting_down_vm: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            wake_tx,
-        });
+            stopping: false,
+            cmd_tx: cmd_tx.clone(),
+        };
+        let supervisor_join = thread::Builder::new()
+            .name("rsld-supervisor".to_string())
+            .spawn(move || {
+                actor.run(cmd_rx);
+            })?;
 
-        let inner_loop = Arc::clone(&inner);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let accept_cmd_tx = cmd_tx.clone();
         let accept_join = thread::Builder::new()
             .name("rsld-accept".to_string())
             .spawn(move || {
-                run_accept_loop(listener, wake_rx, inner_loop);
+                run_accept_loop(listener, wake_rx, stop_loop, accept_cmd_tx);
             })?;
 
-        // Launch persistent GUI renderer & Deskbar tray (if --gui enabled) now that socket is bound.
-        if let Err(e) = inner.launcher.start_persistent_gui(&socket_path) {
-            eprintln!("rsld warning: persistent GUI launch failed: {e}");
-        }
-
         Ok(Self {
-            inner,
+            cmd_tx,
+            stop,
+            wake_tx,
             socket_path,
             accept_join: Some(accept_join),
+            supervisor_join: Some(supervisor_join),
         })
     }
 
@@ -1291,13 +1411,22 @@ impl RslDaemon {
     }
 
     fn stop_inner(&mut self) {
-        self.inner.stop.store(true, Ordering::Release);
-        self.inner.wake();
+        self.stop.store(true, Ordering::Release);
+        let b = 1u8;
+        let _ = unsafe {
+            libc::write(
+                self.wake_tx.as_raw_fd(),
+                (&raw const b).cast::<libc::c_void>(),
+                1,
+            )
+        };
         if let Some(j) = self.accept_join.take() {
             let _ = j.join();
         }
-        self.inner.shutdown_vm();
-        self.inner.launcher.stop_persistent_gui();
+        let _ = self.cmd_tx.send(DaemonCmd::StopDaemon);
+        if let Some(j) = self.supervisor_join.take() {
+            let _ = j.join();
+        }
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -1326,7 +1455,12 @@ impl Drop for ClientSlotGuard {
     }
 }
 
-fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonInner>) {
+fn run_accept_loop(
+    listener: UnixListener,
+    wake_rx: OwnedFd,
+    stop: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<DaemonCmd>,
+) {
     let active_clients = Arc::new(AtomicUsize::new(0));
     let mut pfds = [
         libc::pollfd {
@@ -1341,13 +1475,10 @@ fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonI
         },
     ];
 
-    while !daemon.stop.load(Ordering::Acquire) {
-        daemon.maybe_handle_idle();
-        let timeout_ms = daemon.next_poll_timeout_ms();
-
+    while !stop.load(Ordering::Acquire) {
         pfds[0].revents = 0;
         pfds[1].revents = 0;
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -1359,7 +1490,7 @@ fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonI
         if (pfds[1].revents & libc::POLLIN) != 0 {
             drain_pipe(wake_rx.as_raw_fd());
         }
-        if daemon.stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
         if (pfds[0].revents & libc::POLLIN) != 0 {
@@ -1377,13 +1508,13 @@ fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonI
                             continue;
                         }
                         let _ = stream.set_nonblocking(false);
-                        let d = Arc::clone(&daemon);
+                        let tx = cmd_tx.clone();
                         let guard = ClientSlotGuard(Arc::clone(&active_clients));
                         if thread::Builder::new()
                             .name("rsld-client".to_string())
                             .spawn(move || {
                                 let _guard = guard;
-                                handle_client(stream, d);
+                                handle_client(stream, tx);
                             })
                             .is_err()
                         {

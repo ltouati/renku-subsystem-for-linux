@@ -5,7 +5,6 @@
 //!
 //! Strictly opt-in: only instantiated when `rsld` is launched with `--allow-screen-capture`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::video::VideoSource;
@@ -117,14 +116,15 @@ pub fn bgra_to_yuyv_scaled(
 
 /// Callback fetching a host BGRA32 screen frame into `scratch`, returning
 /// `Some((width, height, stride))` on success.
-pub type ScreenGrabFn = Box<dyn Fn(&mut Vec<u8>) -> Option<(u32, u32, usize)> + Send + Sync>;
+pub type ScreenGrabFn = Box<dyn FnMut(&mut Vec<u8>) -> Option<(u32, u32, usize)> + Send>;
 
 /// `VideoSource` streaming the host RenkuOS desktop at a bounded frame rate (`15 fps`).
 pub struct HostScreenSource {
     grab: ScreenGrabFn,
     fps: u32,
-    active: AtomicBool,
-    scratch: std::sync::Mutex<(Vec<u8>, Option<Instant>)>,
+    active: bool,
+    scratch: Vec<u8>,
+    last_frame: Option<Instant>,
 }
 
 impl HostScreenSource {
@@ -132,18 +132,18 @@ impl HostScreenSource {
         Self {
             grab,
             fps: fps.clamp(1, 30),
-            active: AtomicBool::new(false),
-            scratch: std::sync::Mutex::new((Vec::new(), None)),
+            active: false,
+            scratch: Vec::new(),
+            last_frame: None,
         }
     }
 }
 
 impl VideoSource for HostScreenSource {
-    fn start(&self) -> Option<(u32, u32, u32)> {
-        self.active.store(true, Ordering::Release);
-        let mut guard = self.scratch.lock().ok()?;
-        guard.1 = None;
-        if let Some((sw, sh, _)) = (self.grab)(&mut guard.0) {
+    fn start(&mut self) -> Option<(u32, u32, u32)> {
+        self.active = true;
+        self.last_frame = None;
+        if let Some((sw, sh, _)) = (self.grab)(&mut self.scratch) {
             let (dw, dh) = compute_screen_stream_dims(sw, sh, MAX_SCREEN_STREAM_W, MAX_SCREEN_STREAM_H);
             if dw > 0 && dh > 0 {
                 return Some((dw, dh, self.fps));
@@ -152,38 +152,29 @@ impl VideoSource for HostScreenSource {
         Some((0, 0, self.fps))
     }
 
-    fn read_frame(&self, out: &mut [u8], timeout_ms: u32) -> (usize, u32, u32) {
-        if !self.active.load(Ordering::Acquire) {
+    fn read_frame(&mut self, out: &mut [u8], timeout_ms: u32) -> (usize, u32, u32) {
+        if !self.active {
             return (0, 0, 0);
         }
         let interval = Duration::from_millis(1000 / u64::from(self.fps.max(1)));
-        let mut guard = match self.scratch.lock() {
-            Ok(g) => g,
-            Err(_) => return (0, 0, 0),
-        };
-        if let Some(last) = guard.1 {
+        if let Some(last) = self.last_frame {
             let elapsed = last.elapsed();
             if elapsed < interval {
                 let wait = (interval - elapsed).min(Duration::from_millis(u64::from(timeout_ms)));
-                drop(guard);
                 std::thread::sleep(wait);
-                guard = match self.scratch.lock() {
-                    Ok(g) => g,
-                    Err(_) => return (0, 0, 0),
-                };
             }
         }
-        let Some((sw, sh, stride)) = (self.grab)(&mut guard.0) else {
+        let Some((sw, sh, stride)) = (self.grab)(&mut self.scratch) else {
             return (0, 0, 0);
         };
         let (dw, dh) = compute_screen_stream_dims(sw, sh, MAX_SCREEN_STREAM_W, MAX_SCREEN_STREAM_H);
-        let n = bgra_to_yuyv_scaled(&guard.0, sw, sh, stride, out, dw, dh);
-        guard.1 = Some(Instant::now());
+        let n = bgra_to_yuyv_scaled(&self.scratch, sw, sh, stride, out, dw, dh);
+        self.last_frame = Some(Instant::now());
         (n, dw, dh)
     }
 
-    fn stop(&self) {
-        self.active.store(false, Ordering::Release);
+    fn stop(&mut self) {
+        self.active = false;
     }
 }
 
@@ -222,7 +213,7 @@ mod tests {
 
     #[test]
     fn test_host_screen_source_streams_yuyv_frames() {
-        let src = HostScreenSource::new(
+        let mut src = HostScreenSource::new(
             Box::new(|buf| {
                 buf.resize(4 * 2 * 4, 200);
                 Some((4, 2, 16))

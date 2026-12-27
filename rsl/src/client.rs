@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use rsl_proto::{
@@ -275,23 +275,18 @@ pub fn client_exec_stdio(socket_path: &Path, mut req: ExecRequest, want_pty: boo
     }
 
     let mut reader = connect_and_hello(socket_path)?;
-    let writer = Arc::new(Mutex::new(reader.try_clone()?));
+    let mut writer_stream = reader.try_clone()?;
 
-    {
-        let mut w = writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned writer lock"))?;
-        write_frame(
-            &mut *w,
-            &Frame::OpenSession {
-                id: 1,
-                argv: req.argv,
-                env: req.env,
-                cwd: req.cwd,
-                pty: req.pty,
-            },
-        )?;
-    }
+    write_frame(
+        &mut writer_stream,
+        &Frame::OpenSession {
+            id: 1,
+            argv: req.argv,
+            env: req.env,
+            cwd: req.cwd,
+            pty: req.pty,
+        },
+    )?;
 
     match read_frame(&mut reader)? {
         Some(Frame::SessionOpened { ok: true, .. }) => {}
@@ -308,6 +303,16 @@ pub fn client_exec_stdio(socket_path: &Path, mut req: ExecRequest, want_pty: boo
     };
 
     let done = Arc::new(AtomicBool::new(false));
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(256);
+    let _ = thread::Builder::new()
+        .name("rsl-writer".to_string())
+        .spawn(move || {
+            while let Ok(frame) = frame_rx.recv() {
+                if write_frame(&mut writer_stream, &frame).is_err() {
+                    break;
+                }
+            }
+        });
 
     // Forward SIGWINCH (resize) and non-PTY SIGINT/SIGTERM to guest
     let sig_list = if use_pty {
@@ -318,7 +323,7 @@ pub fn client_exec_stdio(socket_path: &Path, mut req: ExecRequest, want_pty: boo
     let mut sig_handle = None;
     if let Ok(mut signals) = signal_hook::iterator::Signals::new(&sig_list) {
         sig_handle = Some(signals.handle());
-        let sig_writer = Arc::clone(&writer);
+        let sig_tx = frame_tx.clone();
         let sig_done = Arc::clone(&done);
         let _ = thread::Builder::new()
             .name("rsl-signals".to_string())
@@ -339,9 +344,7 @@ pub fn client_exec_stdio(socket_path: &Path, mut req: ExecRequest, want_pty: boo
                     } else {
                         Frame::Signal { id: 1, sig }
                     };
-                    if let Ok(mut w) = sig_writer.lock()
-                        && write_frame(&mut *w, &frame).is_err()
-                    {
+                    if sig_tx.send(frame).is_err() {
                         break;
                     }
                 }
@@ -349,7 +352,7 @@ pub fn client_exec_stdio(socket_path: &Path, mut req: ExecRequest, want_pty: boo
     }
 
     // Forward host stdin -> remote session Stdin
-    let stdin_writer = Arc::clone(&writer);
+    let stdin_tx = frame_tx;
     let stdin_done = Arc::clone(&done);
     let _ = thread::Builder::new()
         .name("rsl-stdin".to_string())
@@ -368,16 +371,12 @@ pub fn client_exec_stdio(socket_path: &Path, mut req: ExecRequest, want_pty: boo
                         id: 1,
                         data: buf[..n as usize].to_vec(),
                     };
-                    if let Ok(mut w) = stdin_writer.lock()
-                        && write_frame(&mut *w, &frame).is_err()
-                    {
+                    if stdin_tx.send(frame).is_err() {
                         break;
                     }
                 } else if n == 0 {
-                    if !use_pty
-                        && let Ok(mut w) = stdin_writer.lock()
-                    {
-                        let _ = write_frame(&mut *w, &Frame::Stdin { id: 1, data: vec![] });
+                    if !use_pty {
+                        let _ = stdin_tx.send(Frame::Stdin { id: 1, data: vec![] });
                     }
                     break;
                 } else {

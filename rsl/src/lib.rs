@@ -91,24 +91,24 @@ pub struct DistroIdleConfig {
 }
 
 /// Strategy for launching the Linux VM on demand (real `vmm-cli` or in-process mock in tests).
-pub trait VmLauncher: Send + Sync + 'static {
-    fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>>;
+pub trait VmLauncher: Send + 'static {
+    fn launch(&mut self) -> anyhow::Result<Box<dyn RunningVm>>;
     fn config_snapshot(&self) -> VmConfigSnapshot {
         VmConfigSnapshot::default()
     }
-    fn update_config(&self, _cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
+    fn update_config(&mut self, _cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
         Ok(())
     }
     fn validate_distro(&self, _name: &str) -> anyhow::Result<()> {
         anyhow::bail!("multi-distro switching is not configured on this launcher")
     }
-    fn switch_distro(&self, _name: &str) -> anyhow::Result<DistroIdleConfig> {
+    fn switch_distro(&mut self, _name: &str) -> anyhow::Result<DistroIdleConfig> {
         anyhow::bail!("multi-distro switching is not configured on this launcher")
     }
-    fn start_persistent_gui(&self, _daemon_socket: &Path) -> anyhow::Result<()> {
+    fn start_persistent_gui(&mut self, _daemon_socket: &Path) -> anyhow::Result<()> {
         Ok(())
     }
-    fn stop_persistent_gui(&self) {}
+    fn stop_persistent_gui(&mut self) {}
     fn reserved_ports(&self) -> Vec<u16> {
         Vec::new()
     }
@@ -191,7 +191,7 @@ mod tests {
     }
 
     impl VmLauncher for MockLauncher {
-        fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+        fn launch(&mut self) -> anyhow::Result<Box<dyn RunningVm>> {
             self.launches.fetch_add(1, Ordering::SeqCst);
             let srv = AgentServer::bind("127.0.0.1:0")?;
             let addr = srv.local_addr();
@@ -219,7 +219,7 @@ mod tests {
                 boot_timeout: Duration::from_secs(5),
                 ..DaemonConfig::default()
             },
-            Arc::new(MockLauncher {
+            Box::new(MockLauncher {
                 launches: Arc::clone(&launches),
             }),
         )
@@ -305,7 +305,7 @@ mod tests {
                 idle_stop_timeout: None,
                 boot_timeout: Duration::from_secs(5),
             },
-            Arc::new(MockLauncher {
+            Box::new(MockLauncher {
                 launches: Arc::clone(&launches),
             }),
         )
@@ -355,7 +355,7 @@ mod tests {
                 boot_timeout: Duration::from_secs(5),
                 ..DaemonConfig::default()
             },
-            Arc::new(MockLauncher {
+            Box::new(MockLauncher {
                 launches: Arc::clone(&launches),
             }),
         )
@@ -369,7 +369,7 @@ mod tests {
                 boot_timeout: Duration::from_secs(5),
                 ..DaemonConfig::default()
             },
-            Arc::new(MockLauncher { launches }),
+            Box::new(MockLauncher { launches }),
         );
         assert!(dup.is_err(), "Second rsld must not unlink a live socket");
         assert!(client_ping(&sock).unwrap());
@@ -429,7 +429,7 @@ mod tests {
             sink: Arc<RecordingSink>,
         }
         impl VmLauncher for WatchingLauncher {
-            fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+            fn launch(&mut self) -> anyhow::Result<Box<dyn RunningVm>> {
                 let srv = AgentServer::bind("127.0.0.1:0")?.with_port_watcher(true);
                 let addr = srv.local_addr();
                 let shutdown = srv.shutdown_handle();
@@ -457,7 +457,7 @@ mod tests {
                 boot_timeout: Duration::from_secs(5),
                 ..DaemonConfig::default()
             },
-            Arc::new(WatchingLauncher {
+            Box::new(WatchingLauncher {
                 sink: Arc::clone(&sink),
             }),
         )
@@ -595,11 +595,11 @@ mod tests {
             }
         }
         struct VsockLauncher {
-            vm: std::sync::Mutex<Option<VsockMockVm>>,
+            vm: Option<VsockMockVm>,
         }
         impl VmLauncher for VsockLauncher {
-            fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
-                Ok(Box::new(self.vm.lock().unwrap().take().unwrap()))
+            fn launch(&mut self) -> anyhow::Result<Box<dyn RunningVm>> {
+                Ok(Box::new(self.vm.take().unwrap()))
             }
         }
 
@@ -610,12 +610,12 @@ mod tests {
                 boot_timeout: Duration::from_secs(5),
                 ..DaemonConfig::default()
             },
-            Arc::new(VsockLauncher {
-                vm: std::sync::Mutex::new(Some(VsockMockVm {
+            Box::new(VsockLauncher {
+                vm: Some(VsockMockVm {
                     vsock_path: vsock_bridge,
                     shutdown,
                     srv_join: Some(srv_join),
-                })),
+                }),
             }),
         )
         .unwrap();
@@ -708,7 +708,7 @@ mod tests {
             cfg: Arc<std::sync::Mutex<VmConfigSnapshot>>,
         }
         impl VmLauncher for ControllableLauncher {
-            fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+            fn launch(&mut self) -> anyhow::Result<Box<dyn RunningVm>> {
                 self.launches.fetch_add(1, Ordering::SeqCst);
                 let srv = AgentServer::bind("127.0.0.1:0")?;
                 let addr = srv.local_addr();
@@ -726,7 +726,7 @@ mod tests {
             fn config_snapshot(&self) -> VmConfigSnapshot {
                 self.cfg.lock().unwrap().clone()
             }
-            fn update_config(&self, new_cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
+            fn update_config(&mut self, new_cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
                 *self.cfg.lock().unwrap() = new_cfg.clone();
                 Ok(())
             }
@@ -740,7 +740,7 @@ mod tests {
                 boot_timeout: Duration::from_secs(5),
                 ..DaemonConfig::default()
             },
-            Arc::new(ControllableLauncher {
+            Box::new(ControllableLauncher {
                 launches: Arc::clone(&launches),
                 paused_flag: Arc::clone(&paused_flag),
                 cfg: Arc::clone(&cfg_store),
@@ -855,7 +855,7 @@ mod tests {
                 boot_timeout: Duration::from_secs(5),
                 ..DaemonConfig::default()
             },
-            Arc::new(MockLauncher {
+            Box::new(MockLauncher {
                 launches: Arc::clone(&launches),
             }),
             Some(Arc::clone(&sink) as Arc<dyn NotificationSink>),
@@ -924,7 +924,7 @@ mod tests {
     }
 
     impl VmLauncher for PausableLauncher {
-        fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+        fn launch(&mut self) -> anyhow::Result<Box<dyn RunningVm>> {
             self.launches.fetch_add(1, Ordering::SeqCst);
             self.paused_flag.store(false, Ordering::SeqCst);
             let srv = AgentServer::bind("127.0.0.1:0")?;
@@ -961,7 +961,7 @@ mod tests {
                 idle_stop_timeout: Some(Duration::from_millis(300)),
                 boot_timeout: Duration::from_secs(5),
             },
-            Arc::new(PausableLauncher {
+            Box::new(PausableLauncher {
                 launches: Arc::clone(&launches),
                 paused_flag: Arc::clone(&paused_flag),
             }),
@@ -1032,7 +1032,7 @@ mod tests {
                 idle_stop_timeout: Some(Duration::from_millis(100)),
                 boot_timeout: Duration::from_secs(5),
             },
-            Arc::new(PausableLauncher {
+            Box::new(PausableLauncher {
                 launches: Arc::clone(&launches),
                 paused_flag: Arc::clone(&paused_flag),
             }),
@@ -1070,7 +1070,7 @@ mod tests {
                 idle_stop_timeout: Some(Duration::from_millis(150)),
                 boot_timeout: Duration::from_secs(5),
             },
-            Arc::new(PausableLauncher {
+            Box::new(PausableLauncher {
                 launches: Arc::clone(&launches2),
                 paused_flag: Arc::clone(&paused_flag2),
             }),

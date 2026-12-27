@@ -595,7 +595,7 @@ fn run_platform(cli: CliArgs) {
         }
     });
     let mut screen_capture_bridge = cli.screen_capture_unix.and_then(|sock| {
-        let source = Arc::new(rsl_gui::screen_capture::HostScreenSource::new(
+        let source = Box::new(rsl_gui::screen_capture::HostScreenSource::new(
             Box::new(rsl_gui::backend::renku::capture_screen_bgra),
             rsl_gui::screen_capture::DEFAULT_SCREEN_FPS,
         ));

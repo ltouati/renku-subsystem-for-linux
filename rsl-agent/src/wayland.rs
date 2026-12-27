@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -419,36 +419,56 @@ fn connect_host_stream(endpoint: &GuiHostEndpoint) -> io::Result<HostStream> {
     }
 }
 
-/// Pipe-backed wakeup queue delivering `GuiHostMsg` events into a Wayland client thread.
-struct ClientEventQueue {
-    queue: Mutex<VecDeque<GuiHostMsg>>,
-    wake_rx: OwnedFd,
-    wake_tx: OwnedFd,
+static NEXT_CLIENT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Pipe-backed sender half delivering `GuiHostMsg` events into a Wayland client thread without a `Mutex`.
+#[derive(Clone)]
+struct ClientEventTx {
+    id: u64,
+    tx: mpsc::Sender<GuiHostMsg>,
+    wake_tx: Arc<OwnedFd>,
 }
 
-impl ClientEventQueue {
-    fn new() -> io::Result<Self> {
+impl ClientEventTx {
+    fn push(&self, msg: GuiHostMsg) -> bool {
+        if self.tx.send(msg).is_err() {
+            return false;
+        }
+        let b = [1u8];
+        let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
+        true
+    }
+}
+
+/// Pipe-backed receiver half exclusively owned by a single `WaylandClient`.
+struct ClientEventRx {
+    rx: mpsc::Receiver<GuiHostMsg>,
+    wake_rx: OwnedFd,
+}
+
+impl ClientEventRx {
+    fn channel() -> io::Result<(ClientEventTx, Self)> {
         let mut fds = [0 as RawFd; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
-            queue: Mutex::new(VecDeque::new()),
-            wake_rx: unsafe { OwnedFd::from_raw_fd(fds[0]) },
-            wake_tx: unsafe { OwnedFd::from_raw_fd(fds[1]) },
-        })
+        let (tx, rx) = mpsc::channel();
+        let id = NEXT_CLIENT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
+        Ok((
+            ClientEventTx {
+                id,
+                tx,
+                wake_tx: Arc::new(unsafe { OwnedFd::from_raw_fd(fds[1]) }),
+            },
+            Self {
+                rx,
+                wake_rx: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+            },
+        ))
     }
 
     fn rx_fd(&self) -> RawFd {
         self.wake_rx.as_raw_fd()
-    }
-
-    fn push(&self, msg: GuiHostMsg) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.push_back(msg);
-        }
-        let b = [1u8];
-        let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
     }
 
     fn drain(&self) -> Vec<GuiHostMsg> {
@@ -465,10 +485,11 @@ impl ClientEventQueue {
                 break;
             }
         }
-        self.queue
-            .lock()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        while let Ok(msg) = self.rx.try_recv() {
+            out.push(msg);
+        }
+        out
     }
 }
 
@@ -595,18 +616,129 @@ fn msg_frame_bytes(msg: &GuiGuestMsg) -> usize {
     }
 }
 
+enum BridgeCtrlCmd {
+    RegisterClient(ClientEventTx),
+    RegisterWindow(u32, ClientEventTx),
+    UnregisterWindow(u32),
+    RouteWindowEvent(u32, GuiHostMsg),
+    GetKeymap(mpsc::SyncSender<String>),
+    SetKeymap(String),
+    GetClipboard(mpsc::SyncSender<(u64, String)>),
+    NextClipboardEpoch(mpsc::SyncSender<u64>),
+    SetClipboardFromHost(String),
+    SetClipboardFromClient {
+        origin_id: u64,
+        text: String,
+        expected_epoch: u64,
+        reply: mpsc::SyncSender<bool>,
+    },
+    Stop,
+}
+
+struct BridgeControlActor {
+    keymap: String,
+    clipboard: (u64, String),
+    window_routes: HashMap<u32, ClientEventTx>,
+    clients: Vec<ClientEventTx>,
+}
+
+impl BridgeControlActor {
+    fn new() -> Self {
+        Self {
+            keymap: MINIMAL_XKB_KEYMAP.to_owned(),
+            clipboard: (0, String::new()),
+            window_routes: HashMap::new(),
+            clients: Vec::new(),
+        }
+    }
+
+    fn broadcast_clipboard(&mut self, text: &str, skip_origin_id: Option<u64>) {
+        self.clients.retain(|tx| {
+            if skip_origin_id == Some(tx.id) {
+                return true;
+            }
+            tx.push(GuiHostMsg::ClipboardUpdate {
+                text: text.to_owned(),
+            })
+        });
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<BridgeCtrlCmd>) {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                BridgeCtrlCmd::RegisterClient(tx) => {
+                    self.clients.push(tx);
+                }
+                BridgeCtrlCmd::RegisterWindow(wid, tx) => {
+                    self.window_routes.insert(wid, tx);
+                }
+                BridgeCtrlCmd::UnregisterWindow(wid) => {
+                    self.window_routes.remove(&wid);
+                }
+                BridgeCtrlCmd::RouteWindowEvent(wid, msg) => {
+                    if let Some(tx) = self.window_routes.get(&wid)
+                        && !tx.push(msg)
+                    {
+                        self.window_routes.remove(&wid);
+                    }
+                }
+                BridgeCtrlCmd::GetKeymap(reply) => {
+                    let _ = reply.send(self.keymap.clone());
+                }
+                BridgeCtrlCmd::SetKeymap(xkb_keymap) => {
+                    self.keymap = xkb_keymap.clone();
+                    self.clients.retain(|tx| {
+                        tx.push(GuiHostMsg::Keymap {
+                            xkb_keymap: xkb_keymap.clone(),
+                        })
+                    });
+                }
+                BridgeCtrlCmd::GetClipboard(reply) => {
+                    let _ = reply.send(self.clipboard.clone());
+                }
+                BridgeCtrlCmd::NextClipboardEpoch(reply) => {
+                    self.clipboard.0 = self.clipboard.0.wrapping_add(1).max(1);
+                    let _ = reply.send(self.clipboard.0);
+                }
+                BridgeCtrlCmd::SetClipboardFromHost(text) => {
+                    self.clipboard.0 = self.clipboard.0.wrapping_add(1).max(1);
+                    self.clipboard.1 = text.clone();
+                    self.broadcast_clipboard(&text, None);
+                }
+                BridgeCtrlCmd::SetClipboardFromClient {
+                    origin_id,
+                    text,
+                    expected_epoch,
+                    reply,
+                } => {
+                    if expected_epoch != 0 && self.clipboard.0 != expected_epoch {
+                        let _ = reply.send(false);
+                        continue;
+                    }
+                    self.clipboard.0 = self.clipboard.0.wrapping_add(1).max(1);
+                    self.clipboard.1 = text.clone();
+                    self.broadcast_clipboard(&text, Some(origin_id));
+                    let _ = reply.send(true);
+                }
+                BridgeCtrlCmd::Stop => break,
+            }
+        }
+    }
+}
+
 /// Shared link between all Wayland clients and the single RenkuOS host GUI renderer connection.
 /// Uses a dedicated async writer thread (`rsl-gui-tx`) so multi-hundred-KiB frame transfers over
-/// VirtIO-Vsock never block `WaylandClient::run` from forwarding keyboard/mouse input events.
+/// VirtIO-Vsock never block `WaylandClient::run` from forwarding keyboard/mouse input events,
+/// and a single control actor (`rsl-wl-ctrl`) owning keymap, clipboard, and event routing state.
 struct SharedHostBridge {
     endpoint: GuiHostEndpoint,
     connect_lock: Mutex<()>,
     tx: Mutex<OutboundQueue>,
     tx_data_cv: Condvar,
     tx_space_cv: Condvar,
-    screen_size: Mutex<(u32, u32)>,
-    keymap: Mutex<String>,
-    clipboard: Mutex<(u64, String)>,
+    screen_w: AtomicU32,
+    screen_h: AtomicU32,
+    ctrl_tx: mpsc::Sender<BridgeCtrlCmd>,
     ivshmem: Mutex<Option<IvshmemRing>>,
     host_shm_size: AtomicU32,
     host_supports_ack: AtomicBool,
@@ -615,8 +747,6 @@ struct SharedHostBridge {
     next_dmabuf_seq: AtomicU32,
     next_window_id: AtomicU32,
     conn_gen: AtomicU64,
-    window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
-    client_queues: Mutex<Vec<Weak<ClientEventQueue>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -631,6 +761,12 @@ impl SharedHostBridge {
         stop: Arc<AtomicBool>,
         ivshmem: Option<IvshmemRing>,
     ) -> Arc<Self> {
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<BridgeCtrlCmd>();
+        let _ = thread::Builder::new()
+            .name("rsl-wl-ctrl".into())
+            .spawn(move || {
+                BridgeControlActor::new().run(ctrl_rx);
+            });
         Arc::new(Self {
             endpoint,
             connect_lock: Mutex::new(()),
@@ -641,9 +777,9 @@ impl SharedHostBridge {
             }),
             tx_data_cv: Condvar::new(),
             tx_space_cv: Condvar::new(),
-            screen_size: Mutex::new((1920, 1080)),
-            keymap: Mutex::new(MINIMAL_XKB_KEYMAP.to_owned()),
-            clipboard: Mutex::new((0, String::new())),
+            screen_w: AtomicU32::new(1920),
+            screen_h: AtomicU32::new(1080),
+            ctrl_tx,
             ivshmem: Mutex::new(ivshmem),
             host_shm_size: AtomicU32::new(0),
             host_supports_ack: AtomicBool::new(false),
@@ -652,8 +788,6 @@ impl SharedHostBridge {
             next_dmabuf_seq: AtomicU32::new(1),
             next_window_id: AtomicU32::new(1),
             conn_gen: AtomicU64::new(0),
-            window_routes: Mutex::new(HashMap::new()),
-            client_queues: Mutex::new(Vec::new()),
             stop,
         })
     }
@@ -886,68 +1020,54 @@ impl SharedHostBridge {
         Some(sent)
     }
 
-    fn register_client(&self, queue: &Arc<ClientEventQueue>) {
-        if let Ok(mut clients) = self.client_queues.lock() {
-            clients.retain(|w| w.strong_count() > 0);
-            clients.push(Arc::downgrade(queue));
-        }
+    fn register_client(&self, tx: ClientEventTx) {
+        let _ = self.ctrl_tx.send(BridgeCtrlCmd::RegisterClient(tx));
     }
 
     fn current_keymap(&self) -> String {
-        self.keymap
-            .lock()
-            .map(|k| k.clone())
-            .unwrap_or_else(|_| MINIMAL_XKB_KEYMAP.to_owned())
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self.ctrl_tx.send(BridgeCtrlCmd::GetKeymap(reply_tx)).is_ok() {
+            reply_rx
+                .recv()
+                .unwrap_or_else(|_| MINIMAL_XKB_KEYMAP.to_owned())
+        } else {
+            MINIMAL_XKB_KEYMAP.to_owned()
+        }
     }
 
     fn current_clipboard(&self) -> (u64, String) {
-        self.clipboard
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_else(|_| (0, String::new()))
-    }
-
-    fn broadcast_clipboard(&self, text: &str, skip_origin: Option<&Arc<ClientEventQueue>>) {
-        let targets: Vec<Arc<ClientEventQueue>> = self
-            .client_queues
-            .lock()
-            .map(|mut list| {
-                list.retain(|w| w.strong_count() > 0);
-                list.iter().filter_map(Weak::upgrade).collect()
-            })
-            .unwrap_or_default();
-        for q in targets {
-            if let Some(orig) = skip_origin
-                && Arc::ptr_eq(&q, orig)
-            {
-                continue;
-            }
-            q.push(GuiHostMsg::ClipboardUpdate {
-                text: text.to_owned(),
-            });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .ctrl_tx
+            .send(BridgeCtrlCmd::GetClipboard(reply_tx))
+            .is_ok()
+        {
+            reply_rx.recv().unwrap_or_else(|_| (0, String::new()))
+        } else {
+            (0, String::new())
         }
     }
 
     fn next_clipboard_epoch(&self) -> u64 {
-        if let Ok(mut cb) = self.clipboard.lock() {
-            cb.0 = cb.0.wrapping_add(1).max(1);
-            cb.0
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .ctrl_tx
+            .send(BridgeCtrlCmd::NextClipboardEpoch(reply_tx))
+            .is_ok()
+        {
+            reply_rx.recv().unwrap_or(0)
         } else {
             0
         }
     }
 
     fn set_clipboard_from_host(&self, text: String) {
-        if let Ok(mut cb) = self.clipboard.lock() {
-            cb.0 = cb.0.wrapping_add(1).max(1);
-            cb.1 = text.clone();
-        }
-        self.broadcast_clipboard(&text, None);
+        let _ = self.ctrl_tx.send(BridgeCtrlCmd::SetClipboardFromHost(text));
     }
 
     fn set_clipboard_from_client(
         self: &Arc<Self>,
-        origin: &Arc<ClientEventQueue>,
+        origin: &ClientEventTx,
         raw_bytes: &[u8],
         expected_epoch: u64,
     ) -> bool {
@@ -955,20 +1075,26 @@ impl SharedHostBridge {
         if text.is_empty() {
             return false;
         }
-        if let Ok(mut cb) = self.clipboard.lock() {
-            if expected_epoch != 0 && cb.0 != expected_epoch {
-                // Superseded by a newer host or guest selection; discard stale async pipe read.
-                return false;
-            }
-            cb.0 = cb.0.wrapping_add(1).max(1);
-            cb.1 = text.clone();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let accepted = self
+            .ctrl_tx
+            .send(BridgeCtrlCmd::SetClipboardFromClient {
+                origin_id: origin.id,
+                text: text.clone(),
+                expected_epoch,
+                reply: reply_tx,
+            })
+            .is_ok()
+            && reply_rx.recv().unwrap_or(false);
+        if !accepted {
+            return false;
         }
-        self.broadcast_clipboard(&text, Some(origin));
         let _ = self.send(GuiGuestMsg::ClipboardSet { text });
         true
     }
 
     fn notify_stop(&self) {
+        let _ = self.ctrl_tx.send(BridgeCtrlCmd::Stop);
         self.tx_data_cv.notify_all();
         self.tx_space_cv.notify_all();
     }
@@ -977,20 +1103,23 @@ impl SharedHostBridge {
         self.next_window_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register_window(&self, window_id: u32, queue: Arc<ClientEventQueue>) {
-        if let Ok(mut routes) = self.window_routes.lock() {
-            routes.insert(window_id, queue);
-        }
+    fn register_window(&self, window_id: u32, tx: ClientEventTx) {
+        let _ = self
+            .ctrl_tx
+            .send(BridgeCtrlCmd::RegisterWindow(window_id, tx));
     }
 
     fn unregister_window(&self, window_id: u32) {
-        if let Ok(mut routes) = self.window_routes.lock() {
-            routes.remove(&window_id);
-        }
+        let _ = self
+            .ctrl_tx
+            .send(BridgeCtrlCmd::UnregisterWindow(window_id));
     }
 
     fn screen_size(&self) -> (u32, u32) {
-        self.screen_size.lock().map(|s| *s).unwrap_or((1920, 1080))
+        (
+            self.screen_w.load(Ordering::Acquire),
+            self.screen_h.load(Ordering::Acquire),
+        )
     }
 
     /// Lazily establish the host GUI connection (with `Hello` / `HelloAck` handshake)
@@ -1021,14 +1150,11 @@ impl SharedHostBridge {
                 screen_width,
                 screen_height,
             } if version == GUI_PROTOCOL_VERSION && ok => {
-                if let Ok(mut sz) = self.screen_size.lock()
-                    && screen_width > 0
-                    && screen_height > 0
-                {
-                    *sz = (
-                        screen_width.min(MAX_GUI_DIM),
-                        screen_height.min(MAX_GUI_DIM),
-                    );
+                if screen_width > 0 && screen_height > 0 {
+                    self.screen_w
+                        .store(screen_width.min(MAX_GUI_DIM), Ordering::Release);
+                    self.screen_h
+                        .store(screen_height.min(MAX_GUI_DIM), Ordering::Release);
                 }
             }
             other => {
@@ -1114,22 +1240,7 @@ impl SharedHostBridge {
             match read_gui_host_msg(&mut reader) {
                 Ok(GuiHostMsg::Keymap { xkb_keymap }) => {
                     if !xkb_keymap.is_empty() {
-                        if let Ok(mut km) = self.keymap.lock() {
-                            *km = xkb_keymap.clone();
-                        }
-                        let targets: Vec<Arc<ClientEventQueue>> = self
-                            .client_queues
-                            .lock()
-                            .map(|mut list| {
-                                list.retain(|w| w.strong_count() > 0);
-                                list.iter().filter_map(Weak::upgrade).collect()
-                            })
-                            .unwrap_or_default();
-                        for q in targets {
-                            q.push(GuiHostMsg::Keymap {
-                                xkb_keymap: xkb_keymap.clone(),
-                            });
-                        }
+                        let _ = self.ctrl_tx.send(BridgeCtrlCmd::SetKeymap(xkb_keymap));
                     }
                 }
                 Ok(GuiHostMsg::ClipboardUpdate { text }) => {
@@ -1193,14 +1304,9 @@ impl SharedHostBridge {
                         | GuiHostMsg::ThemeUpdate { .. } => None,
                     };
                     if let Some(wid) = target_id {
-                        let sink = self
-                            .window_routes
-                            .lock()
-                            .ok()
-                            .and_then(|r| r.get(&wid).cloned());
-                        if let Some(q) = sink {
-                            q.push(msg);
-                        }
+                        let _ = self
+                            .ctrl_tx
+                            .send(BridgeCtrlCmd::RouteWindowEvent(wid, msg));
                     }
                 }
                 Err(e) => {
@@ -2624,7 +2730,8 @@ struct WaylandClient {
     peer_pid: Option<i32>,
     force_disconnect: bool,
     bridge: Arc<SharedHostBridge>,
-    host_events: Arc<ClientEventQueue>,
+    host_events: ClientEventRx,
+    host_events_tx: ClientEventTx,
     start_time: Instant,
     serial: u32,
     composite_scratch: Vec<u8>,
@@ -2700,8 +2807,8 @@ impl WaylandClient {
         let is_xwayland_client = is_pid_xwayland(peer_pid);
         let mut objects = HashMap::new();
         objects.insert(1, ObjKind::Display);
-        let host_events = Arc::new(ClientEventQueue::new()?);
-        bridge.register_client(&host_events);
+        let (host_events_tx, host_events) = ClientEventRx::channel()?;
+        bridge.register_client(host_events_tx.clone());
         let (drm_render_fd, drm_render_dev_t) = match probe_drm_render_node() {
             Some((fd, dev_t)) => (Some(fd), Some(dev_t)),
             None => {
@@ -2720,6 +2827,7 @@ impl WaylandClient {
             force_disconnect: false,
             bridge,
             host_events,
+            host_events_tx,
             start_time: Instant::now(),
             serial: 1,
             composite_scratch: Vec::new(),
@@ -3629,7 +3737,7 @@ impl WaylandClient {
                 );
                 self.window_to_toplevel.insert(wid, tl_id);
                 self.bridge
-                    .register_window(wid, Arc::clone(&self.host_events));
+                    .register_window(wid, self.host_events_tx.clone());
             }
             (ObjKind::XdgSurface, 2) => {
                 // get_popup(id, parent, positioner)
@@ -4028,7 +4136,7 @@ impl WaylandClient {
                             spawn_clipboard_pipe_reader(
                                 read_fd,
                                 Arc::clone(&self.bridge),
-                                Arc::clone(&self.host_events),
+                                self.host_events_tx.clone(),
                                 epoch,
                             );
                         }
@@ -5573,7 +5681,7 @@ impl WaylandClient {
             self.objects.insert(tl_id, ObjKind::XdgToplevel);
             let window_id = self.bridge.alloc_window_id();
             self.bridge
-                .register_window(window_id, Arc::clone(&self.host_events));
+                .register_window(window_id, self.host_events_tx.clone());
             self.xdg_surfaces.insert(
                 xs_id,
                 XdgSurfaceState {
@@ -6353,7 +6461,7 @@ fn write_bytes_to_fd_async(fd: OwnedFd, data: Vec<u8>) {
 fn spawn_clipboard_pipe_reader(
     read_fd: OwnedFd,
     bridge: Arc<SharedHostBridge>,
-    origin: Arc<ClientEventQueue>,
+    origin: ClientEventTx,
     expected_epoch: u64,
 ) {
     let Some(io_guard) = ClipboardIoGuard::try_acquire() else {
@@ -8713,7 +8821,7 @@ mod tests {
             GuiHostEndpoint::Unix(PathBuf::from("/nonexistent-clip-epoch.sock")),
             stop,
         );
-        let origin = Arc::new(ClientEventQueue::new().unwrap());
+        let (origin, _origin_rx) = ClientEventRx::channel().unwrap();
         let stale_epoch = bridge.next_clipboard_epoch();
         bridge.set_clipboard_from_host("Newer RenkuOS Copy".into());
         assert!(!bridge.set_clipboard_from_client(&origin, b"Stale Linux Copy", stale_epoch));

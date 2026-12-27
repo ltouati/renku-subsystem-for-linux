@@ -4,8 +4,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -252,59 +251,36 @@ enum ControlCmd {
 
 /// Asynchronous VM control service owned by `rsl-gui`:
 /// - Never blocks the RenkuOS UI looper while starting/restarting/stopping the VM.
-/// - Polls `rsld` every 2 seconds so CLI commands (`rsl --pause`, `rsl --shutdown`) are
-///   reflected live in the Deskbar status badge and Configuration Popup.
+/// - Polls `rsld` periodically on the same actor thread via `recv_timeout` so CLI commands
+///   (`rsl --pause`, `rsl --shutdown`) are reflected live in the Deskbar status badge and
+///   Configuration Popup without a second polling thread or condvar.
 pub struct VmControlService {
     controller: VmController,
     latest: Arc<Mutex<VmStatusSnapshot>>,
-    cmd_tx: Mutex<Option<mpsc::Sender<ControlCmd>>>,
-    stop_flag: Arc<AtomicBool>,
-    poll_wake: Arc<(Mutex<bool>, Condvar)>,
+    cmd_tx: mpsc::Sender<ControlCmd>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    poller: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VmControlService {
     pub fn start(daemon_sock: PathBuf, sink: Arc<dyn VmStatusSink>) -> Arc<Self> {
         let controller = VmController::new(daemon_sock);
         let latest = Arc::new(Mutex::new(VmStatusSnapshot::default()));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let poll_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
 
-        // Worker thread handles user-initiated actions sequentially without blocking UI.
         let w_ctrl = controller.clone();
         let w_latest = Arc::clone(&latest);
-        let w_sink = Arc::clone(&sink);
-        let w_wake = Arc::clone(&poll_wake);
         let worker = thread::Builder::new()
             .name("rsl-gui-vmctl".into())
             .spawn(move || {
-                Self::worker_loop(w_ctrl, w_latest, w_sink, w_wake, cmd_rx);
-            })
-            .ok();
-
-        // Poller thread keeps tray badge & popup synchronized every 2s.
-        let p_ctrl = controller.clone();
-        let p_latest = Arc::clone(&latest);
-        let p_sink = Arc::clone(&sink);
-        let p_stop = Arc::clone(&stop_flag);
-        let p_wake = Arc::clone(&poll_wake);
-        let poller = thread::Builder::new()
-            .name("rsl-gui-vmpoll".into())
-            .spawn(move || {
-                Self::poll_loop(p_ctrl, p_latest, p_sink, p_stop, p_wake);
+                Self::worker_loop(w_ctrl, w_latest, sink, cmd_rx);
             })
             .ok();
 
         Arc::new(Self {
             controller,
             latest,
-            cmd_tx: Mutex::new(Some(cmd_tx)),
-            stop_flag,
-            poll_wake,
+            cmd_tx,
             worker: Mutex::new(worker),
-            poller: Mutex::new(poller),
         })
     }
 
@@ -315,38 +291,22 @@ impl VmControlService {
     }
 
     pub fn request_refresh(&self) {
-        if let Ok(g) = self.cmd_tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.send(ControlCmd::RefreshNow);
-        }
+        let _ = self.cmd_tx.send(ControlCmd::RefreshNow);
     }
 
     pub fn dispatch_action(&self, action: VmControlAction) {
-        if let Ok(g) = self.cmd_tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.send(ControlCmd::Action(action));
-        }
+        let _ = self.cmd_tx.send(ControlCmd::Action(action));
     }
 
     pub fn dispatch_set_config(&self, config: VmConfigSnapshot, restart_if_running: bool) {
-        if let Ok(g) = self.cmd_tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.send(ControlCmd::SetConfig {
-                config,
-                restart_if_running,
-            });
-        }
+        let _ = self.cmd_tx.send(ControlCmd::SetConfig {
+            config,
+            restart_if_running,
+        });
     }
 
     pub fn dispatch_switch_distro(&self, name: String) {
-        if let Ok(g) = self.cmd_tx.lock()
-            && let Some(tx) = g.as_ref()
-        {
-            let _ = tx.send(ControlCmd::SwitchDistro(name));
-        }
+        let _ = self.cmd_tx.send(ControlCmd::SwitchDistro(name));
     }
 
     #[must_use]
@@ -355,25 +315,8 @@ impl VmControlService {
     }
 
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-        {
-            let (lock, cv) = &*self.poll_wake;
-            if let Ok(mut woken) = lock.lock() {
-                *woken = true;
-                cv.notify_all();
-            }
-        }
-        if let Ok(mut g) = self.cmd_tx.lock()
-            && let Some(tx) = g.take()
-        {
-            let _ = tx.send(ControlCmd::Stop);
-        }
+        let _ = self.cmd_tx.send(ControlCmd::Stop);
         if let Ok(mut h) = self.worker.lock()
-            && let Some(handle) = h.take()
-        {
-            let _ = handle.join();
-        }
-        if let Ok(mut h) = self.poller.lock()
             && let Some(handle) = h.take()
         {
             let _ = handle.join();
@@ -384,18 +327,33 @@ impl VmControlService {
         ctrl: VmController,
         latest: Arc<Mutex<VmStatusSnapshot>>,
         sink: Arc<dyn VmStatusSink>,
-        poll_wake: Arc<(Mutex<bool>, Condvar)>,
         rx: mpsc::Receiver<ControlCmd>,
     ) {
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                ControlCmd::Stop => break,
-                ControlCmd::RefreshNow => {
-                    if let Ok(snap) = ctrl.fetch_status() {
-                        Self::publish(&latest, &sink, snap);
+        let mut current = VmStatusSnapshot::default();
+        let mut first_poll = true;
+
+        // Initial poll so the Deskbar badge and popup populate immediately.
+        Self::poll_once(&ctrl, &mut current, &mut first_poll, &latest, &sink);
+
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(ControlCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    Self::poll_once(&ctrl, &mut current, &mut first_poll, &latest, &sink);
+                }
+                Ok(ControlCmd::RefreshNow) => {
+                    if let Ok(mut snap) = ctrl.fetch_status() {
+                        snap.routes = if snap.state == VmRunState::Running {
+                            ctrl.fetch_routes().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        current = snap;
+                        first_poll = false;
+                        Self::publish(&latest, &sink, &current);
                     }
                 }
-                ControlCmd::Action(action) => {
+                Ok(ControlCmd::Action(action)) => {
                     let busy_text = match action {
                         VmControlAction::Start => "Starting Linux VM…",
                         VmControlAction::Stop => "Stopping Linux VM…",
@@ -404,7 +362,7 @@ impl VmControlService {
                         VmControlAction::Restart => "Restarting Linux VM…",
                         VmControlAction::Status => "Checking VM status…",
                     };
-                    Self::publish_busy(&latest, &sink, busy_text);
+                    Self::publish_busy(&mut current, &latest, &sink, busy_text);
                     match ctrl.control(action) {
                         Ok(mut snap) => {
                             if snap.notice_message.is_none() {
@@ -420,22 +378,26 @@ impl VmControlService {
                                     snap.notice_message = None;
                                 }
                             }
-                            Self::publish(&latest, &sink, snap);
+                            if snap.state == VmRunState::Running {
+                                snap.routes = ctrl.fetch_routes().unwrap_or_default();
+                            }
+                            current = snap;
+                            first_poll = false;
+                            Self::publish(&latest, &sink, &current);
                         }
-                        Err(e) => Self::publish_error(&latest, &sink, e),
+                        Err(e) => Self::publish_error(&mut current, &latest, &sink, e),
                     }
-                    Self::nudge_poller(&poll_wake);
                 }
-                ControlCmd::SetConfig {
+                Ok(ControlCmd::SetConfig {
                     config,
                     restart_if_running,
-                } => {
+                }) => {
                     let busy_text = if restart_if_running {
                         "Applying config & restarting VM…"
                     } else {
                         "Saving configuration…"
                     };
-                    Self::publish_busy(&latest, &sink, busy_text);
+                    Self::publish_busy(&mut current, &latest, &sink, busy_text);
                     match ctrl.set_config(config, restart_if_running) {
                         Ok(mut snap) => {
                             if snap.notice_message.is_none() {
@@ -445,128 +407,100 @@ impl VmControlService {
                                     "Configuration saved.".into()
                                 });
                             }
-                            Self::publish(&latest, &sink, snap);
+                            if snap.state == VmRunState::Running {
+                                snap.routes = ctrl.fetch_routes().unwrap_or_default();
+                            }
+                            current = snap;
+                            first_poll = false;
+                            Self::publish(&latest, &sink, &current);
                         }
-                        Err(e) => Self::publish_error(&latest, &sink, e),
+                        Err(e) => Self::publish_error(&mut current, &latest, &sink, e),
                     }
-                    Self::nudge_poller(&poll_wake);
                 }
-                ControlCmd::SwitchDistro(name) => {
+                Ok(ControlCmd::SwitchDistro(name)) => {
                     let busy_text = format!("Switching to '{name}'…");
-                    Self::publish_busy(&latest, &sink, &busy_text);
+                    Self::publish_busy(&mut current, &latest, &sink, &busy_text);
                     match ctrl.switch_distro(&name, true) {
-                        Ok(snap) => Self::publish(&latest, &sink, snap),
-                        Err(e) => Self::publish_error(&latest, &sink, e),
+                        Ok(mut snap) => {
+                            if snap.state == VmRunState::Running {
+                                snap.routes = ctrl.fetch_routes().unwrap_or_default();
+                            }
+                            current = snap;
+                            first_poll = false;
+                            Self::publish(&latest, &sink, &current);
+                        }
+                        Err(e) => Self::publish_error(&mut current, &latest, &sink, e),
                     }
-                    Self::nudge_poller(&poll_wake);
                 }
             }
         }
     }
 
-    fn poll_loop(
-        ctrl: VmController,
-        latest: Arc<Mutex<VmStatusSnapshot>>,
-        sink: Arc<dyn VmStatusSink>,
-        stop_flag: Arc<AtomicBool>,
-        poll_wake: Arc<(Mutex<bool>, Condvar)>,
+    fn poll_once(
+        ctrl: &VmController,
+        current: &mut VmStatusSnapshot,
+        first_poll: &mut bool,
+        latest: &Mutex<VmStatusSnapshot>,
+        sink: &Arc<dyn VmStatusSink>,
     ) {
-        let mut first = true;
-        while !stop_flag.load(Ordering::Acquire) {
-            match ctrl.fetch_status() {
-                Ok(mut snap) => {
-                    snap.routes = if snap.state == VmRunState::Running {
-                        ctrl.fetch_routes().unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    let should_emit = {
-                        let mut cur = latest.lock().unwrap_or_else(|e| e.into_inner());
-                        if cur.busy_message.is_some() {
-                            false
-                        } else if first
-                            || cur.state != snap.state
-                            || cur.config != snap.config
-                            || cur.routes != snap.routes
-                        {
-                            cur.state = snap.state;
-                            cur.config = snap.config.clone();
-                            cur.routes = snap.routes.clone();
-                            first = false;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_emit {
-                        let to_emit = latest
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| snap);
-                        sink.on_vm_status_updated(&to_emit);
-                    }
+        match ctrl.fetch_status() {
+            Ok(mut snap) => {
+                snap.routes = if snap.state == VmRunState::Running {
+                    ctrl.fetch_routes().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if current.busy_message.is_none()
+                    && (*first_poll
+                        || current.state != snap.state
+                        || current.config != snap.config
+                        || current.routes != snap.routes)
+                {
+                    current.state = snap.state;
+                    current.config = snap.config;
+                    current.routes = snap.routes;
+                    *first_poll = false;
+                    Self::publish(latest, sink, current);
                 }
-                Err(_) if first => {
-                    first = false;
-                }
-                Err(_) => {}
             }
-
-            let (lock, cv) = &*poll_wake;
-            if let Ok(guard) = lock.lock() {
-                let (mut guard, _) = cv
-                    .wait_timeout(guard, Duration::from_secs(1))
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard = false;
+            Err(_) if *first_poll => {
+                *first_poll = false;
             }
+            Err(_) => {}
         }
     }
 
     fn publish(
         latest: &Mutex<VmStatusSnapshot>,
         sink: &Arc<dyn VmStatusSink>,
-        snap: VmStatusSnapshot,
+        snap: &VmStatusSnapshot,
     ) {
         if let Ok(mut g) = latest.lock() {
             *g = snap.clone();
         }
-        sink.on_vm_status_updated(&snap);
+        sink.on_vm_status_updated(snap);
     }
 
     fn publish_busy(
+        current: &mut VmStatusSnapshot,
         latest: &Mutex<VmStatusSnapshot>,
         sink: &Arc<dyn VmStatusSink>,
         msg: &str,
     ) {
-        let snap = {
-            let mut g = latest.lock().unwrap_or_else(|e| e.into_inner());
-            g.busy_message = Some(msg.to_owned());
-            g.notice_message = None;
-            g.clone()
-        };
-        sink.on_vm_status_updated(&snap);
+        current.busy_message = Some(msg.to_owned());
+        current.notice_message = None;
+        Self::publish(latest, sink, current);
     }
 
     fn publish_error(
+        current: &mut VmStatusSnapshot,
         latest: &Mutex<VmStatusSnapshot>,
         sink: &Arc<dyn VmStatusSink>,
         err: String,
     ) {
-        let snap = {
-            let mut g = latest.lock().unwrap_or_else(|e| e.into_inner());
-            g.busy_message = None;
-            g.notice_message = Some(format!("Error: {err}"));
-            g.clone()
-        };
-        sink.on_vm_status_updated(&snap);
-    }
-
-    fn nudge_poller(poll_wake: &(Mutex<bool>, Condvar)) {
-        let (lock, cv) = poll_wake;
-        if let Ok(mut woken) = lock.lock() {
-            *woken = true;
-            cv.notify_all();
-        }
+        current.busy_message = None;
+        current.notice_message = Some(format!("Error: {err}"));
+        Self::publish(latest, sink, current);
     }
 }
 
@@ -599,6 +533,7 @@ mod tests {
     use super::*;
     use std::io;
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct RecordingSink {
         updates: Mutex<Vec<VmStatusSnapshot>>,

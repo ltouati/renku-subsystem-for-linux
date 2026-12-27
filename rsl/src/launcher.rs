@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -213,74 +213,55 @@ impl PersistentGui {
 }
 
 pub struct VmmCliLauncher {
-    cfg: RwLock<VmmCliConfig>,
-    daemon_socket: RwLock<Option<PathBuf>>,
-    persistent_gui: Mutex<Option<PersistentGui>>,
-    interop_server: Mutex<Option<InteropServer>>,
-    ssh_agent_bridge: Mutex<Option<SshAgentHostBridge>>,
+    cfg: VmmCliConfig,
+    daemon_socket: Option<PathBuf>,
+    persistent_gui: Option<PersistentGui>,
+    interop_server: Option<InteropServer>,
+    ssh_agent_bridge: Option<SshAgentHostBridge>,
 }
 
 impl VmmCliLauncher {
     #[must_use]
     pub fn new(cfg: VmmCliConfig) -> Self {
         Self {
-            cfg: RwLock::new(cfg),
-            daemon_socket: RwLock::new(None),
-            persistent_gui: Mutex::new(None),
-            interop_server: Mutex::new(None),
-            ssh_agent_bridge: Mutex::new(None),
+            cfg,
+            daemon_socket: None,
+            persistent_gui: None,
+            interop_server: None,
+            ssh_agent_bridge: None,
         }
     }
 
-    fn ensure_interop_server(&self) {
-        let (vsock_path, allow_host_exec, allow_ssh_agent) = match self.cfg.read() {
-            Ok(c) => (c.vsock_socket.clone(), c.allow_host_exec, c.allow_ssh_agent),
-            Err(_) => return,
-        };
-        let Some(vsock_path) = vsock_path else {
+    fn ensure_interop_server(&mut self) {
+        let Some(vsock_path) = self.cfg.vsock_socket.clone() else {
             return;
         };
-        let Ok(mut slot) = self.interop_server.lock() else {
-            return;
-        };
-        if slot.is_none() {
+        if self.interop_server.is_none() {
             let sock =
                 interop_vsock_socket_path(&vsock_path, rsl_proto::interop::DEFAULT_INTEROP_PORT);
             let exec = Arc::new(RenkuHostExecutor {
-                allow_host_exec,
+                allow_host_exec: self.cfg.allow_host_exec,
                 ..RenkuHostExecutor::default()
             });
             if let Ok(srv) = InteropServer::start(sock, exec) {
-                *slot = Some(srv);
+                self.interop_server = Some(srv);
             }
         }
-        drop(slot);
-        if allow_ssh_agent
-            && let Ok(mut ssh_slot) = self.ssh_agent_bridge.lock()
-            && ssh_slot.is_none()
-        {
+        if self.cfg.allow_ssh_agent && self.ssh_agent_bridge.is_none() {
             let ssh_sock = interop_vsock_socket_path(
                 &vsock_path,
                 rsl_proto::interop::DEFAULT_SSH_AGENT_PORT,
             );
             if let Ok(bridge) = SshAgentHostBridge::start(ssh_sock) {
-                *ssh_slot = Some(bridge);
+                self.ssh_agent_bridge = Some(bridge);
             }
         }
     }
 
-    fn ensure_gui_process(&self) -> anyhow::Result<Option<PathBuf>> {
-        let cfg = self
-            .cfg
-            .read()
-            .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?
-            .clone();
+    fn ensure_gui_process(&mut self) -> anyhow::Result<Option<PathBuf>> {
+        let cfg = &self.cfg;
         let gui_enabled = cfg.gui_binary.is_some();
-        let daemon_sock = self
-            .daemon_socket
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
+        let daemon_sock = self.daemon_socket.as_ref();
         let gui_bin = if let Some(ref b) = cfg.gui_binary {
             b.clone()
         } else if cfg.default_gui_binary.is_file() && daemon_sock.is_some() {
@@ -316,11 +297,7 @@ impl VmmCliLauncher {
                     PathBuf::new(),
                 )
             };
-        let mut slot = self
-            .persistent_gui
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned persistent_gui lock"))?;
-        if let Some(pg) = slot.as_mut() {
+        if let Some(pg) = self.persistent_gui.as_mut() {
             if pg.is_alive()
                 && pg.gui_enabled == gui_enabled
                 && pg.audio_enabled == cfg.enable_audio
@@ -332,7 +309,7 @@ impl VmmCliLauncher {
             }
             // Feature gating changed (e.g. GUI, webcam, or audio toggled): restart rsl-gui
             // so disabled host bridge/capture sockets are immediately closed and unlinked.
-            if let Some(mut old) = slot.take() {
+            if let Some(mut old) = self.persistent_gui.take() {
                 old.stop();
             }
         }
@@ -405,7 +382,7 @@ impl VmmCliLauncher {
                 thread::sleep(Duration::from_millis(15));
             }
         }
-        *slot = Some(PersistentGui {
+        self.persistent_gui = Some(PersistentGui {
             child: gchild,
             reaped: false,
             gui_socket: gui_sock,
@@ -568,39 +545,35 @@ impl Drop for ChildRunningVm {
 }
 
 impl VmLauncher for VmmCliLauncher {
-    fn start_persistent_gui(&self, daemon_socket: &Path) -> anyhow::Result<()> {
-        if let Ok(mut ds) = self.daemon_socket.write() {
-            *ds = Some(daemon_socket.to_path_buf());
-        }
+    fn start_persistent_gui(&mut self, daemon_socket: &Path) -> anyhow::Result<()> {
+        self.daemon_socket = Some(daemon_socket.to_path_buf());
         self.ensure_interop_server();
         let _ = self.ensure_gui_process()?;
         Ok(())
     }
 
-    fn stop_persistent_gui(&self) {
-        if let Ok(mut slot) = self.persistent_gui.lock()
-            && let Some(mut pg) = slot.take()
-        {
+    fn stop_persistent_gui(&mut self) {
+        if let Some(mut pg) = self.persistent_gui.take() {
             pg.stop();
         }
-        if let Ok(mut slot) = self.interop_server.lock()
-            && let Some(mut srv) = slot.take()
-        {
+        if let Some(mut srv) = self.interop_server.take() {
             srv.stop();
+        }
+        if let Some(mut ssh) = self.ssh_agent_bridge.take() {
+            ssh.stop();
         }
     }
 
     fn reserved_ports(&self) -> Vec<u16> {
-        self.cfg
-            .read()
-            .map(|c| vec![c.host_agent_port, c.guest_agent_port, c.gui_port])
-            .unwrap_or_default()
+        vec![
+            self.cfg.host_agent_port,
+            self.cfg.guest_agent_port,
+            self.cfg.gui_port,
+        ]
     }
 
     fn config_snapshot(&self) -> VmConfigSnapshot {
-        let Ok(cfg) = self.cfg.read() else {
-            return VmConfigSnapshot::default();
-        };
+        let cfg = &self.cfg;
         let available_distros = cfg
             .config_dir
             .as_ref()
@@ -635,11 +608,7 @@ impl VmLauncher for VmmCliLauncher {
     }
 
     fn validate_distro(&self, name: &str) -> anyhow::Result<()> {
-        let cfg = self
-            .cfg
-            .read()
-            .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?;
-        let Some(ref config_dir) = cfg.config_dir else {
+        let Some(ref config_dir) = self.cfg.config_dir else {
             anyhow::bail!("multi-distro registry is not configured");
         };
         let reg = DistroRegistry::load(config_dir)?;
@@ -649,11 +618,8 @@ impl VmLauncher for VmmCliLauncher {
         Ok(())
     }
 
-    fn switch_distro(&self, name: &str) -> anyhow::Result<DistroIdleConfig> {
-        let mut cfg = self
-            .cfg
-            .write()
-            .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?;
+    fn switch_distro(&mut self, name: &str) -> anyhow::Result<DistroIdleConfig> {
+        let cfg = &mut self.cfg;
         let Some(ref config_dir) = cfg.config_dir else {
             anyhow::bail!("multi-distro registry is not configured");
         };
@@ -696,60 +662,51 @@ impl VmLauncher for VmmCliLauncher {
         })
     }
 
-    fn update_config(&self, new_cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
+    fn update_config(&mut self, new_cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
         if !(128..=65_536).contains(&new_cfg.memory_mib) {
             anyhow::bail!("memory_mib must be between 128 and 65536");
         }
         if !(1..=15).contains(&new_cfg.cpus) {
             anyhow::bail!("cpus must be between 1 and 15");
         }
-        let cb = {
-            let mut cfg = self
-                .cfg
-                .write()
-                .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?;
-            if !new_cfg.enable_net && cfg.vsock_socket.is_none() {
-                anyhow::bail!("disabling networking requires --vsock");
-            }
-            cfg.memory_mib = new_cfg.memory_mib;
-            cfg.num_cpus = new_cfg.cpus;
-            cfg.enable_net = new_cfg.enable_net;
-            cfg.enable_balloon = new_cfg.enable_balloon;
-            cfg.enable_audio = new_cfg.enable_audio;
-            cfg.enable_webcam = new_cfg.enable_webcam;
-            cfg.enable_gpu_3d = new_cfg.enable_gpu_3d;
-            cfg.enable_docker = new_cfg.enable_docker;
-            if new_cfg.enable_share {
-                let p = if new_cfg.share_path.trim().is_empty() {
-                    cfg.default_share_dir.clone()
-                } else {
-                    PathBuf::from(&new_cfg.share_path)
-                };
-                cfg.share_dir = Some(p);
+        let cfg = &mut self.cfg;
+        if !new_cfg.enable_net && cfg.vsock_socket.is_none() {
+            anyhow::bail!("disabling networking requires --vsock");
+        }
+        cfg.memory_mib = new_cfg.memory_mib;
+        cfg.num_cpus = new_cfg.cpus;
+        cfg.enable_net = new_cfg.enable_net;
+        cfg.enable_balloon = new_cfg.enable_balloon;
+        cfg.enable_audio = new_cfg.enable_audio;
+        cfg.enable_webcam = new_cfg.enable_webcam;
+        cfg.enable_gpu_3d = new_cfg.enable_gpu_3d;
+        cfg.enable_docker = new_cfg.enable_docker;
+        if new_cfg.enable_share {
+            let p = if new_cfg.share_path.trim().is_empty() {
+                cfg.default_share_dir.clone()
             } else {
-                cfg.share_dir = None;
+                PathBuf::from(&new_cfg.share_path)
+            };
+            cfg.share_dir = Some(p);
+        } else {
+            cfg.share_dir = None;
+        }
+        if new_cfg.enable_gui {
+            if cfg.gui_binary.is_none() {
+                cfg.gui_binary = Some(cfg.default_gui_binary.clone());
             }
-            if new_cfg.enable_gui {
-                if cfg.gui_binary.is_none() {
-                    cfg.gui_binary = Some(cfg.default_gui_binary.clone());
-                }
-            } else {
-                cfg.gui_binary = None;
-            }
-            cfg.on_config_updated.clone()
-        };
+        } else {
+            cfg.gui_binary = None;
+        }
+        let cb = cfg.on_config_updated.clone();
         if let Some(f) = cb {
             f(new_cfg);
         }
         Ok(())
     }
 
-    fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
-        let cfg = self
-            .cfg
-            .read()
-            .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?
-            .clone();
+    fn launch(&mut self) -> anyhow::Result<Box<dyn RunningVm>> {
+        let cfg = self.cfg.clone();
 
         if !cfg.disk.exists()
             && let Some(prov) = cfg.provision.as_ref()
@@ -935,11 +892,11 @@ impl VmLauncher for VmmCliLauncher {
 
 impl VmmCliLauncher {
     fn balloon_ctl_socket_path(&self) -> Option<PathBuf> {
-        let cfg = self.cfg.read().ok()?;
-        let base = cfg
+        let base = self
+            .cfg
             .vsock_socket
             .as_ref()
-            .or(cfg.net_ctl_socket.as_ref())?;
+            .or(self.cfg.net_ctl_socket.as_ref())?;
         let mut s = base.clone().into_os_string();
         s.push(".balloon");
         Some(PathBuf::from(s))
@@ -1087,7 +1044,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let vsock = dir.join("test.vsock.sock");
 
-        let launcher = VmmCliLauncher::new(VmmCliConfig {
+        let mut launcher = VmmCliLauncher::new(VmmCliConfig {
             vmm_cli: PathBuf::from("/bin/true"),
             kernel: PathBuf::from("/dev/null"),
             disk: PathBuf::from("/dev/null"),
@@ -1123,14 +1080,14 @@ mod tests {
 
         launcher.ensure_interop_server();
         assert!(
-            launcher.ssh_agent_bridge.lock().unwrap().is_none(),
+            launcher.ssh_agent_bridge.is_none(),
             "SshAgentHostBridge must remain disabled when allow_ssh_agent is false"
         );
         let ssh_sock =
             interop_vsock_socket_path(&vsock, rsl_proto::interop::DEFAULT_SSH_AGENT_PORT);
         assert!(!ssh_sock.exists());
 
-        if let Some(mut srv) = launcher.interop_server.lock().unwrap().take() {
+        if let Some(mut srv) = launcher.interop_server.take() {
             srv.stop();
         }
         let _ = std::fs::remove_dir_all(&dir);

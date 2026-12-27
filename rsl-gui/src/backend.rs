@@ -986,14 +986,13 @@ pub mod renku {
         handle: *mut BeVideoInHandle,
     }
 
-    // SAFETY: `RslVideoRecorder` synchronizes all frame-mailbox & lifecycle ops internally.
+    // SAFETY: `RslVideoRecorder` is exclusively owned by a single `VideoCaptureBridge` worker.
     unsafe impl Send for RenkuVideoSource {}
-    unsafe impl Sync for RenkuVideoSource {}
 
     impl RenkuVideoSource {
         #[must_use]
-        pub fn new() -> Arc<Self> {
-            Arc::new(Self {
+        pub fn new() -> Box<Self> {
+            Box::new(Self {
                 handle: unsafe { be_video_in_create() },
             })
         }
@@ -1035,7 +1034,7 @@ pub mod renku {
     }
 
     impl crate::video::VideoSource for RenkuVideoSource {
-        fn start(&self) -> Option<(u32, u32, u32)> {
+        fn start(&mut self) -> Option<(u32, u32, u32)> {
             if self.handle.is_null() {
                 return None;
             }
@@ -1046,7 +1045,7 @@ pub mod renku {
             if ok { Some((w, h, fps)) } else { None }
         }
 
-        fn read_frame(&self, out: &mut [u8], timeout_ms: u32) -> (usize, u32, u32) {
+        fn read_frame(&mut self, out: &mut [u8], timeout_ms: u32) -> (usize, u32, u32) {
             if self.handle.is_null() || out.is_empty() {
                 return (0, 0, 0);
             }
@@ -1065,7 +1064,7 @@ pub mod renku {
             (n, w, h)
         }
 
-        fn stop(&self) {
+        fn stop(&mut self) {
             if !self.handle.is_null() {
                 unsafe { be_video_in_stop(self.handle) };
             }

@@ -24,7 +24,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use rsl_proto::{
@@ -564,16 +564,22 @@ enum SessionStdin {
 struct ActiveSession {
     pid: i32,
     stdin: SessionStdin,
+    reaped: Arc<AtomicBool>,
 }
 
-type SharedWriter = Arc<Mutex<AgentStream>>;
-type SessionTable = Arc<Mutex<HashMap<u32, ActiveSession>>>;
+type FrameTx = mpsc::SyncSender<Frame>;
+type SessionTable = HashMap<u32, ActiveSession>;
 
-fn send_frame(writer: &SharedWriter, frame: &Frame) -> io::Result<()> {
-    let mut guard = writer
-        .lock()
-        .map_err(|_| io::Error::other("poisoned writer lock"))?;
-    write_frame(&mut *guard, frame)
+fn send_frame(writer: &FrameTx, frame: Frame) -> io::Result<()> {
+    writer
+        .send(frame)
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "agent writer closed"))
+}
+
+fn drain_reaped_sessions(sessions: &mut SessionTable, reaped_rx: &mpsc::Receiver<u32>) {
+    while let Ok(done_id) = reaped_rx.try_recv() {
+        sessions.remove(&done_id);
+    }
 }
 
 /// Handle a single multiplexed `rsl-proto` TCP connection.
@@ -596,16 +602,26 @@ fn handle_connection_with_options(
     defaults: Arc<SessionDefaults>,
     tunnel_targets: docker::AllowedTunnelTargets,
 ) -> io::Result<()> {
-    let writer_stream = reader.try_clone()?;
-    let writer: SharedWriter = Arc::new(Mutex::new(writer_stream));
-    let sessions: SessionTable = Arc::new(Mutex::new(HashMap::new()));
+    let mut writer_stream = reader.try_clone()?;
+    let (writer, writer_rx) = mpsc::sync_channel::<Frame>(256);
+    let writer_join = thread::Builder::new()
+        .name("rsl-agent-tx".to_string())
+        .spawn(move || {
+            while let Ok(frame) = writer_rx.recv() {
+                if write_frame(&mut writer_stream, &frame).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let mut sessions: SessionTable = HashMap::new();
+    let (reaped_tx, reaped_rx) = mpsc::channel::<u32>();
 
     // 1. Require Hello handshake first.
     match read_frame(&mut reader)? {
         Some(Frame::Hello { version }) if version == PROTOCOL_VERSION => {
             send_frame(
                 &writer,
-                &Frame::HelloAck {
+                Frame::HelloAck {
                     version: PROTOCOL_VERSION,
                     ok: true,
                 },
@@ -614,17 +630,21 @@ fn handle_connection_with_options(
         Some(Frame::Hello { .. }) => {
             let _ = send_frame(
                 &writer,
-                &Frame::HelloAck {
+                Frame::HelloAck {
                     version: PROTOCOL_VERSION,
                     ok: false,
                 },
             );
+            drop(writer);
+            let _ = writer_join.join();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "protocol version mismatch",
             ));
         }
         _ => {
+            drop(writer);
+            let _ = writer_join.join();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "expected Hello handshake",
@@ -637,7 +657,7 @@ fn handle_connection_with_options(
     let conn_alive = Arc::new(AtomicBool::new(true));
     let port_watcher_join = if watch_ports {
         let alive = Arc::clone(&conn_alive);
-        let w = Arc::clone(&writer);
+        let w = writer.clone();
         let container_sockets =
             docker::default_container_sockets(defaults.default_user.as_ref().map(|u| u.uid));
         thread::Builder::new()
@@ -656,7 +676,7 @@ fn handle_connection_with_options(
                         for chunk in added.chunks(MAX_PORT_LIST) {
                             if send_frame(
                                 &w,
-                                &Frame::PortUpdate {
+                                Frame::PortUpdate {
                                     added: chunk.to_vec(),
                                     removed: Vec::new(),
                                 },
@@ -671,7 +691,7 @@ fn handle_connection_with_options(
                             for chunk in removed.chunks(MAX_PORT_LIST) {
                                 if send_frame(
                                     &w,
-                                    &Frame::PortUpdate {
+                                    Frame::PortUpdate {
                                         added: Vec::new(),
                                         removed: chunk.to_vec(),
                                     },
@@ -700,7 +720,7 @@ fn handle_connection_with_options(
                             docker::sync_guest_hosts_entries(Path::new("/etc/hosts"), &host_entries);
                             if send_frame(
                                 &w,
-                                &Frame::RoutesUpdate {
+                                Frame::RoutesUpdate {
                                     routes: routes.clone(),
                                 },
                             )
@@ -733,7 +753,7 @@ fn handle_connection_with_options(
                         if mem_total_mib > 0
                             && send_frame(
                                 &w,
-                                &Frame::ResourceStats {
+                                Frame::ResourceStats {
                                     cpu_pct_tenths,
                                     mem_used_mib,
                                     mem_total_mib,
@@ -756,9 +776,10 @@ fn handle_connection_with_options(
     // 2. Dispatch multiplexed control & I/O frames.
     let loop_res: io::Result<()> = (|| {
         while let Some(frame) = read_frame(&mut reader)? {
+            drain_reaped_sessions(&mut sessions, &reaped_rx);
             match frame {
                 Frame::Ping => {
-                    send_frame(&writer, &Frame::Pong)?;
+                    send_frame(&writer, Frame::Pong)?;
                 }
                 Frame::Shutdown => {
                     shutdown.request_shutdown();
@@ -777,13 +798,14 @@ fn handle_connection_with_options(
                         env,
                         cwd,
                         pty,
-                        Arc::clone(&writer),
-                        Arc::clone(&sessions),
+                        writer.clone(),
+                        &mut sessions,
+                        reaped_tx.clone(),
                         &defaults,
                     ) {
                         send_frame(
                             &writer,
-                            &Frame::SessionOpened {
+                            Frame::SessionOpened {
                                 id,
                                 ok: false,
                                 error: e.to_string(),
@@ -792,7 +814,7 @@ fn handle_connection_with_options(
                     }
                 }
                 Frame::Stdin { id, data } => {
-                    write_session_stdin(&sessions, id, &data);
+                    write_session_stdin(&mut sessions, id, &data);
                 }
                 Frame::Resize { id, rows, cols } => {
                     resize_session(&sessions, id, rows, cols);
@@ -811,14 +833,17 @@ fn handle_connection_with_options(
     if let Some(j) = port_watcher_join {
         let _ = j.join();
     }
-    if let Ok(mut map) = sessions.lock() {
-        for (_, sess) in map.drain() {
+    drain_reaped_sessions(&mut sessions, &reaped_rx);
+    for (_, sess) in sessions.drain() {
+        if !sess.reaped.load(Ordering::Acquire) {
             unsafe {
                 libc::kill(-sess.pid, libc::SIGHUP);
                 libc::kill(-sess.pid, libc::SIGTERM);
             }
         }
     }
+    drop(writer);
+    let _ = writer_join.join();
 
     loop_res
 }
@@ -1198,23 +1223,19 @@ fn open_session(
     env: Vec<(String, String)>,
     cwd: String,
     pty_opt: Option<WinSize>,
-    writer: SharedWriter,
-    sessions: SessionTable,
+    writer: FrameTx,
+    sessions: &mut SessionTable,
+    reaped_tx: mpsc::Sender<u32>,
     defaults: &SessionDefaults,
 ) -> io::Result<()> {
-    {
-        let guard = sessions
-            .lock()
-            .map_err(|_| io::Error::other("poisoned session lock"))?;
-        if guard.len() >= MAX_SESSIONS_PER_CONN {
-            return Err(io::Error::other("MAX_SESSIONS_PER_CONN exceeded"));
-        }
-        if guard.contains_key(&id) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("duplicate session id {id}"),
-            ));
-        }
+    if sessions.len() >= MAX_SESSIONS_PER_CONN {
+        return Err(io::Error::other("MAX_SESSIONS_PER_CONN exceeded"));
+    }
+    if sessions.contains_key(&id) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("duplicate session id {id}"),
+        ));
     }
 
     let session_user =
@@ -1231,6 +1252,7 @@ fn open_session(
             xdg_dir,
             writer,
             sessions,
+            reaped_tx,
         ),
         Some(ws) => {
             #[cfg(target_os = "linux")]
@@ -1245,6 +1267,7 @@ fn open_session(
                     xdg_dir,
                     writer,
                     sessions,
+                    reaped_tx,
                 )
             }
             #[cfg(not(target_os = "linux"))]
@@ -1267,8 +1290,9 @@ fn spawn_piped_session(
     cwd: &str,
     session_user: Option<&user::GuestUser>,
     xdg_runtime_dir: Option<&Path>,
-    writer: SharedWriter,
-    sessions: SessionTable,
+    writer: FrameTx,
+    sessions: &mut SessionTable,
+    reaped_tx: mpsc::Sender<u32>,
 ) -> io::Result<()> {
     let mut cmd = build_base_command(argv, env, cwd, session_user, xdg_runtime_dir)?;
     cmd.stdin(Stdio::piped())
@@ -1297,23 +1321,22 @@ fn spawn_piped_session(
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let reaped = Arc::new(AtomicBool::new(false));
 
-    sessions
-        .lock()
-        .map_err(|_| io::Error::other("poisoned session lock"))?
-        .insert(
-            id,
-            ActiveSession {
-                pid,
-                stdin: SessionStdin::Pipe(stdin),
-            },
-        );
+    sessions.insert(
+        id,
+        ActiveSession {
+            pid,
+            stdin: SessionStdin::Pipe(stdin),
+            reaped: Arc::clone(&reaped),
+        },
+    );
 
     // Emit SessionOpened strictly BEFORE spawning reader/waiter threads so clients
     // always observe SessionOpened prior to any Stdout/Stderr/Exit frames.
     send_frame(
         &writer,
-        &Frame::SessionOpened {
+        Frame::SessionOpened {
             id,
             ok: true,
             error: String::new(),
@@ -1321,16 +1344,16 @@ fn spawn_piped_session(
     )?;
 
     let out_thread = stdout.map(|mut r| {
-        let w = Arc::clone(&writer);
+        let w = writer.clone();
         thread::spawn(move || pump_reader_to_frame(&mut r, &w, id, false))
     });
     let err_thread = stderr.map(|mut r| {
-        let w = Arc::clone(&writer);
+        let w = writer.clone();
         thread::spawn(move || pump_reader_to_frame(&mut r, &w, id, true))
     });
 
     thread::spawn(move || {
-        wait_and_finish(id, child, out_thread, err_thread, writer, sessions);
+        wait_and_finish(id, child, out_thread, err_thread, writer, reaped, reaped_tx);
     });
 
     Ok(())
@@ -1346,8 +1369,9 @@ fn spawn_pty_session(
     ws: WinSize,
     session_user: Option<&user::GuestUser>,
     xdg_runtime_dir: Option<&Path>,
-    writer: SharedWriter,
-    sessions: SessionTable,
+    writer: FrameTx,
+    sessions: &mut SessionTable,
+    reaped_tx: mpsc::Sender<u32>,
 ) -> io::Result<()> {
     let (master, slave) = pty::open_pty(ws)?;
     let slave_raw = slave.as_raw_fd();
@@ -1396,29 +1420,28 @@ fn spawn_pty_session(
     let pid = child.id() as i32;
     let master_arc = Arc::new(master);
     let master_for_reader = Arc::clone(&master_arc);
+    let reaped = Arc::new(AtomicBool::new(false));
 
-    sessions
-        .lock()
-        .map_err(|_| io::Error::other("poisoned session lock"))?
-        .insert(
-            id,
-            ActiveSession {
-                pid,
-                stdin: SessionStdin::Pty(master_arc),
-            },
-        );
+    sessions.insert(
+        id,
+        ActiveSession {
+            pid,
+            stdin: SessionStdin::Pty(master_arc),
+            reaped: Arc::clone(&reaped),
+        },
+    );
 
     // Emit SessionOpened strictly BEFORE spawning reader/waiter threads.
     send_frame(
         &writer,
-        &Frame::SessionOpened {
+        Frame::SessionOpened {
             id,
             ok: true,
             error: String::new(),
         },
     )?;
 
-    let w_clone = Arc::clone(&writer);
+    let w_clone = writer.clone();
     let reader_thread = thread::spawn(move || {
         let mut buf = [0u8; STREAM_CHUNK_SIZE];
         loop {
@@ -1432,7 +1455,7 @@ fn spawn_pty_session(
             if n > 0 {
                 if send_frame(
                     &w_clone,
-                    &Frame::Stdout {
+                    Frame::Stdout {
                         id,
                         data: buf[..n as usize].to_vec(),
                     },
@@ -1455,13 +1478,21 @@ fn spawn_pty_session(
     });
 
     thread::spawn(move || {
-        wait_and_finish(id, child, Some(reader_thread), None, writer, sessions);
+        wait_and_finish(
+            id,
+            child,
+            Some(reader_thread),
+            None,
+            writer,
+            reaped,
+            reaped_tx,
+        );
     });
 
     Ok(())
 }
 
-fn pump_reader_to_frame<R: Read>(reader: &mut R, writer: &SharedWriter, id: u32, is_stderr: bool) {
+fn pump_reader_to_frame<R: Read>(reader: &mut R, writer: &FrameTx, id: u32, is_stderr: bool) {
     let mut buf = [0u8; STREAM_CHUNK_SIZE];
     loop {
         match reader.read(&mut buf) {
@@ -1478,7 +1509,7 @@ fn pump_reader_to_frame<R: Read>(reader: &mut R, writer: &SharedWriter, id: u32,
                         data: buf[..n].to_vec(),
                     }
                 };
-                if send_frame(writer, &frame).is_err() {
+                if send_frame(writer, frame).is_err() {
                     break;
                 }
             }
@@ -1493,15 +1524,15 @@ fn wait_and_finish(
     mut child: Child,
     out_thread: Option<thread::JoinHandle<()>>,
     err_thread: Option<thread::JoinHandle<()>>,
-    writer: SharedWriter,
-    sessions: SessionTable,
+    writer: FrameTx,
+    reaped: Arc<AtomicBool>,
+    reaped_tx: mpsc::Sender<u32>,
 ) {
     let status = child.wait();
-    // Remove from `sessions` immediately after reaping so a late `Frame::Signal` or disconnect
-    // cannot `kill(-pid)` an unrelated process if the kernel recycles the PID while draining I/O.
-    if let Ok(mut map) = sessions.lock() {
-        map.remove(&id);
-    }
+    // Mark reaped immediately after wait() so a late `Frame::Signal` or disconnect cannot
+    // `kill(-pid)` an unrelated process if the kernel recycles the PID while draining I/O.
+    reaped.store(true, Ordering::Release);
+    let _ = reaped_tx.send(id);
     // Always drain stdout/stderr/PTY readers BEFORE sending Exit so no output is lost.
     if let Some(t) = out_thread {
         let _ = t.join();
@@ -1515,14 +1546,11 @@ fn wait_and_finish(
             .unwrap_or_else(|| st.signal().map_or(1, |sig| 128 + sig)),
         Err(_) => 1,
     };
-    let _ = send_frame(&writer, &Frame::Exit { id, code });
+    let _ = send_frame(&writer, Frame::Exit { id, code });
 }
 
-fn write_session_stdin(sessions: &SessionTable, id: u32, data: &[u8]) {
-    let Ok(mut map) = sessions.lock() else {
-        return;
-    };
-    let Some(sess) = map.get_mut(&id) else {
+fn write_session_stdin(sessions: &mut SessionTable, id: u32, data: &[u8]) {
+    let Some(sess) = sessions.get_mut(&id) else {
         return;
     };
     match &mut sess.stdin {
@@ -1563,10 +1591,7 @@ fn write_session_stdin(sessions: &SessionTable, id: u32, data: &[u8]) {
 fn resize_session(sessions: &SessionTable, id: u32, rows: u16, cols: u16) {
     #[cfg(target_os = "linux")]
     {
-        let Ok(map) = sessions.lock() else {
-            return;
-        };
-        if let Some(sess) = map.get(&id)
+        if let Some(sess) = sessions.get(&id)
             && let SessionStdin::Pty(master) = &sess.stdin
         {
             let _ = pty::resize_pty(master.as_raw_fd(), rows, cols);
@@ -1579,10 +1604,9 @@ fn resize_session(sessions: &SessionTable, id: u32, rows: u16, cols: u16) {
 }
 
 fn signal_session(sessions: &SessionTable, id: u32, sig: i32) {
-    let Ok(map) = sessions.lock() else {
-        return;
-    };
-    if let Some(sess) = map.get(&id) {
+    if let Some(sess) = sessions.get(&id)
+        && !sess.reaped.load(Ordering::Acquire)
+    {
         unsafe {
             libc::kill(-sess.pid, sig);
         }

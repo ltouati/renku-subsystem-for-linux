@@ -9,8 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -30,46 +30,53 @@ const VIDEO_VERIFIER_YUYV_PATTERN: [u8; 4] = [0x5A, 0x80, 0xA5, 0x80];
 /// Deterministic 48 kHz stereo S16LE PCM frame `[L_lo, L_hi, R_lo, R_hi]`.
 const AUDIO_IN_VERIFIER_PCM_PATTERN: [u8; 4] = [0x34, 0x12, 0x78, 0x56];
 
+#[derive(Clone)]
 struct SharedLog {
-    file: Mutex<Option<File>>,
+    tx: mpsc::Sender<String>,
 }
 
 impl SharedLog {
-    fn open(path: &str) -> Arc<Self> {
-        Arc::new(Self {
-            file: Mutex::new(File::create(path).ok()),
-        })
+    fn open(path: &str) -> Self {
+        let (tx, rx) = mpsc::channel::<String>();
+        let mut file = File::create(path).ok();
+        let _ = thread::Builder::new()
+            .name("gui-verifier-log".into())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    if let Some(ref mut f) = file {
+                        let _ = writeln!(f, "{line}");
+                        let _ = f.flush();
+                    }
+                }
+            });
+        Self { tx }
     }
 
     fn write_line(&self, line: &str) {
-        if let Ok(mut guard) = self.file.lock()
-            && let Some(ref mut f) = *guard
-        {
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
-        }
+        let _ = self.tx.send(line.to_owned());
     }
 }
 
 struct VerifierVideoSource {
-    log: Arc<SharedLog>,
-    connects: AtomicUsize,
-    frames_sent: AtomicUsize,
+    log: SharedLog,
+    connects: usize,
+    frames_sent: usize,
 }
 
 impl VerifierVideoSource {
-    fn new(log: Arc<SharedLog>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(log: SharedLog) -> Box<Self> {
+        Box::new(Self {
             log,
-            connects: AtomicUsize::new(0),
-            frames_sent: AtomicUsize::new(0),
+            connects: 0,
+            frames_sent: 0,
         })
     }
 }
 
 impl VideoSource for VerifierVideoSource {
-    fn start(&self) -> Option<(u32, u32, u32)> {
-        let count = self.connects.fetch_add(1, Ordering::AcqRel) + 1;
+    fn start(&mut self) -> Option<(u32, u32, u32)> {
+        self.connects += 1;
+        let count = self.connects;
         self.log.write_line(&format!(
             "VIDEO_VERIFIER_START count={count} size={}x{}",
             VIDEO_VERIFIER_WIDTH, VIDEO_VERIFIER_HEIGHT
@@ -77,7 +84,7 @@ impl VideoSource for VerifierVideoSource {
         Some((VIDEO_VERIFIER_WIDTH, VIDEO_VERIFIER_HEIGHT, VIDEO_VERIFIER_FPS))
     }
 
-    fn read_frame(&self, out: &mut [u8], _timeout_ms: u32) -> (usize, u32, u32) {
+    fn read_frame(&mut self, out: &mut [u8], _timeout_ms: u32) -> (usize, u32, u32) {
         thread::sleep(Duration::from_millis(33));
         if out.len() < VIDEO_VERIFIER_FRAME_BYTES {
             return (0, VIDEO_VERIFIER_WIDTH, VIDEO_VERIFIER_HEIGHT);
@@ -86,7 +93,8 @@ impl VideoSource for VerifierVideoSource {
         for chunk in dst.as_chunks_mut::<4>().0 {
             *chunk = VIDEO_VERIFIER_YUYV_PATTERN;
         }
-        let seq = self.frames_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        self.frames_sent += 1;
+        let seq = self.frames_sent;
         if seq <= 3 || seq.is_multiple_of(10) {
             self.log
                 .write_line(&format!("VIDEO_VERIFIER_FRAME seq={seq}"));
@@ -98,23 +106,22 @@ impl VideoSource for VerifierVideoSource {
         )
     }
 
-    fn stop(&self) {
-        let connects = self.connects.load(Ordering::Acquire);
-        let frames = self.frames_sent.load(Ordering::Acquire);
+    fn stop(&mut self) {
         self.log.write_line(&format!(
-            "VIDEO_VERIFIER_STOP connects={connects} frames={frames}"
+            "VIDEO_VERIFIER_STOP connects={} frames={}",
+            self.connects, self.frames_sent
         ));
     }
 }
 
 struct VerifierAudioSource {
-    log: Arc<SharedLog>,
+    log: SharedLog,
     connects: AtomicU32,
     chunks_sent: AtomicU32,
 }
 
 impl VerifierAudioSource {
-    fn new(log: Arc<SharedLog>) -> Arc<Self> {
+    fn new(log: SharedLog) -> Arc<Self> {
         Arc::new(Self {
             log,
             connects: AtomicU32::new(0),
@@ -185,7 +192,7 @@ fn main() {
         let mut in_os = apath.into_os_string();
         in_os.push(".in");
         let in_sock = PathBuf::from(in_os);
-        let src = VerifierAudioSource::new(Arc::clone(&log));
+        let src = VerifierAudioSource::new(log.clone());
         match AudioCaptureBridge::start(in_sock, src) {
             Ok(bridge) => {
                 log.write_line("AUDIO_IN_VERIFIER_LISTENING");
@@ -201,7 +208,7 @@ fn main() {
     };
 
     let mut _video_bridge = if let Some(vpath) = video_unix {
-        let src = VerifierVideoSource::new(Arc::clone(&log));
+        let src = VerifierVideoSource::new(log.clone());
         match VideoCaptureBridge::start(vpath, src) {
             Ok(bridge) => {
                 log.write_line("VIDEO_VERIFIER_LISTENING");

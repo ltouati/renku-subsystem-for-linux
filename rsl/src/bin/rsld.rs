@@ -784,7 +784,7 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
-    let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
+    let launcher = Box::new(VmmCliLauncher::new(VmmCliConfig {
         vmm_cli: vmm_cli_abs,
         kernel: kernel_abs,
         disk: disk_abs,
