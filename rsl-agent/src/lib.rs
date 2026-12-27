@@ -1038,9 +1038,6 @@ pub fn augment_browser_gpu_args(
     let mut out = Vec::with_capacity(argv.len() + 8);
     out.push(prog.clone());
     let has_flag = |f: &str| argv.iter().skip(1).any(|a| a == f || a.starts_with(&format!("{f}=")));
-    if !has_flag("--enable-unsafe-webgpu") {
-        out.push("--enable-unsafe-webgpu".to_string());
-    }
     // Use V4L2 (/dev/video0 RSL Webcam) directly rather than org.freedesktop.portal.Camera
     // (which rsl-screencast-portal does not implement, causing a black camera preview in Meet).
     if !has_flag("--disable-features") {
@@ -2035,25 +2032,23 @@ mod tests {
     #[test]
     fn test_augment_browser_gpu_args_hw_venus_and_swiftshader_fallback() {
         let chrome = vec!["/usr/bin/google-chrome-stable".to_string(), "https://example.com".to_string()];
-        // Without hardware Venus: WebGPU + SwiftShader WebGL/WebGPU fallback
+        // Without hardware Venus: SwiftShader WebGL fallback (no --enable-unsafe-webgpu banner)
         let sw = augment_browser_gpu_args(&chrome, false, false);
         assert_eq!(
             sw,
             vec![
                 "/usr/bin/google-chrome-stable",
-                "--enable-unsafe-webgpu",
                 "--disable-features=WebRtcPipeWireCamera",
                 "--enable-unsafe-swiftshader",
                 "https://example.com",
             ]
         );
-        // With hardware Venus (no HW VA-API): WebGPU + ANGLE-Vulkan (direct Venus) + explicit --disable-gpu-rasterization
+        // With hardware Venus (no HW VA-API): ANGLE-Vulkan (direct Venus) + explicit --disable-gpu-rasterization
         let hw = augment_browser_gpu_args(&chrome, true, false);
         assert_eq!(
             hw,
             vec![
                 "/usr/bin/google-chrome-stable",
-                "--enable-unsafe-webgpu",
                 "--disable-features=WebRtcPipeWireCamera",
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
@@ -2068,7 +2063,6 @@ mod tests {
             hw_va,
             vec![
                 "/usr/bin/google-chrome-stable",
-                "--enable-unsafe-webgpu",
                 "--disable-features=WebRtcPipeWireCamera",
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
@@ -2086,7 +2080,7 @@ mod tests {
         assert_eq!(augment_browser_gpu_args(&ver, false, false), ver);
         let nogpu = vec!["google-chrome".to_string(), "--disable-gpu".to_string()];
         assert_eq!(augment_browser_gpu_args(&nogpu, true, true), nogpu);
-        // Existing caller flags are not duplicated
+        // Existing caller flags (including opt-in --enable-unsafe-webgpu) are preserved, not duplicated
         let custom = vec![
             "chromium".to_string(),
             "--enable-unsafe-webgpu".to_string(),
