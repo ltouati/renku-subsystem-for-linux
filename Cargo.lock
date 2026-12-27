@@ -810,7 +810,7 @@ dependencies = [
 [[package]]
 name = "qcow2"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-virtualization#497c1624e0457968841ee8751ce3f50636c86e3e"
+source = "git+https://github.com/ltouati/renku-virtualization#70a6a1823d4115f810f190a7156e92a79e69e25a"
 
 [[package]]
 name = "quote"
@@ -864,7 +864,7 @@ source = "git+https://github.com/ltouati/RenkuShell#b4504204bce5b32346197b1a3dc4
 [[package]]
 name = "renku-shm"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-virtualization#497c1624e0457968841ee8751ce3f50636c86e3e"
+source = "git+https://github.com/ltouati/renku-virtualization#70a6a1823d4115f810f190a7156e92a79e69e25a"
 
 [[package]]
 name = "rfc6979"
