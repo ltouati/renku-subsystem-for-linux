@@ -1105,7 +1105,9 @@ impl SharedHostBridge {
     }
 
     fn notify_stop(&self) {
-        let _ = self.ctrl_tx.try_send(BridgeCtrlCmd::Stop);
+        // `BridgeControlActor` never blocks, so blocking `send` guarantees delivery of `Stop`
+        // before joining `ctrl_thread` even if `ctrl_tx` was transiently full.
+        let _ = self.ctrl_tx.send(BridgeCtrlCmd::Stop);
         self.tx_data_cv.notify_all();
         self.tx_space_cv.notify_all();
         if let Ok(mut slot) = self.ctrl_thread.lock()

@@ -8,7 +8,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -728,7 +728,7 @@ pub struct GuiSession {
     endpoint: ListenEndpoint,
     backend: Arc<dyn GuiBackend>,
     cmd_tx: mpsc::SyncSender<SessionCmd>,
-    active_conn_fd: AtomicI32,
+    active_shutdown: Mutex<Option<ClientStream>>,
     screen_w: AtomicU32,
     screen_h: AtomicU32,
     stop: AtomicBool,
@@ -788,7 +788,7 @@ impl GuiSession {
             endpoint,
             backend,
             cmd_tx,
-            active_conn_fd: AtomicI32::new(-1),
+            active_shutdown: Mutex::new(None),
             screen_w: AtomicU32::new(1920),
             screen_h: AtomicU32::new(1080),
             stop: AtomicBool::new(false),
@@ -829,13 +829,12 @@ impl GuiSession {
     /// Signal stop, interrupt active client socket, and join the listener and state actor threads.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let fd = self.active_conn_fd.swap(-1, Ordering::AcqRel);
-        if fd >= 0 {
-            // Shut down the active client fd directly so `server_loop` unblocks immediately
-            // even if `SessionActor` is blocked in a slow write on a wedged guest socket.
-            unsafe {
-                libc::shutdown(fd, libc::SHUT_RDWR);
-            }
+        if let Ok(mut slot) = self.active_shutdown.lock()
+            && let Some(stream) = slot.take()
+        {
+            // Shut down the cloned active client stream directly (holding a live OwnedFd so
+            // POSIX fd reuse is impossible) without blocking on `SessionActor`.
+            stream.shutdown_both();
         }
         let _ = self.cmd_tx.try_send(SessionCmd::ShutdownActive);
         let server_h = self
@@ -874,9 +873,15 @@ impl GuiSession {
                             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                         );
                     }
-                    self.active_conn_fd.store(stream.raw_fd(), Ordering::Release);
+                    if let Ok(shutdown_clone) = stream.try_clone()
+                        && let Ok(mut slot) = self.active_shutdown.lock()
+                    {
+                        *slot = Some(shutdown_clone);
+                    }
                     self.handle_connection(conn_id, stream, &mut shm);
-                    self.active_conn_fd.store(-1, Ordering::Release);
+                    if let Ok(mut slot) = self.active_shutdown.lock() {
+                        *slot = None;
+                    }
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                     if self
                         .cmd_tx
