@@ -1715,32 +1715,38 @@ impl DmabufBacking {
         }
 
         if ptr.is_null() && !(allow_zero_copy_res_id && virtgpu_res_id != 0) {
-            let p = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    map_len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    dmabuf_fd.as_raw_fd(),
-                    0,
-                )
-            };
-            if p == libc::MAP_FAILED {
-                let err = io::Error::last_os_error();
-                if bo_handle != 0
-                    && let Some(ref dfd) = drm_fd
-                {
-                    let mut close = DrmGemClose {
-                        handle: bo_handle,
-                        pad: 0,
-                    };
-                    unsafe {
-                        libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_GEM_CLOSE as _, &mut close);
+            // Only `mmap` non-GEM fallback FDs when `F_SEAL_SHRINK` is confirmed so an
+            // unprivileged client cannot `ftruncate(fd, 0)` and kill `rsl-agent` with SIGBUS.
+            // Unsealed FDs fall back to `pread(2)` in `read_at()`.
+            let can_mmap = bo_handle != 0 || is_fd_shrink_sealed(dmabuf_fd.as_raw_fd());
+            if can_mmap {
+                let p = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        map_len,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        dmabuf_fd.as_raw_fd(),
+                        0,
+                    )
+                };
+                if p == libc::MAP_FAILED {
+                    let err = io::Error::last_os_error();
+                    if bo_handle != 0
+                        && let Some(ref dfd) = drm_fd
+                    {
+                        let mut close = DrmGemClose {
+                            handle: bo_handle,
+                            pad: 0,
+                        };
+                        unsafe {
+                            libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_GEM_CLOSE as _, &mut close);
+                        }
                     }
+                    return Err(err);
                 }
-                return Err(err);
+                ptr = p.cast();
             }
-            ptr = p.cast();
         }
 
         let swap_rb = matches!(format, DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888);
@@ -1824,12 +1830,50 @@ impl DmabufBacking {
         }
     }
 
-    fn slice(&self) -> &[u8] {
-        if self.ptr.is_null() || self.map_len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(self.ptr, self.map_len) }
+    /// Copy `dst.len()` bytes starting at `offset` without forming `&[u8]` over peer-writable
+    /// shared memory (avoiding Rust UB) and falling back to `pread(2)` for unsealed FDs (immune
+    /// to `SIGBUS` if the client truncates the fd).
+    fn read_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
         }
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.map_len {
+            return false;
+        }
+        if !self.ptr.is_null() {
+            // SAFETY: `[offset..end]` is bounds-checked against `self.map_len`, and
+            // `copy_shared_relaxed` performs relaxed atomic reads without creating `&[u8]`.
+            unsafe {
+                rsl_proto::copy_shared_relaxed(self.ptr.add(offset), dst);
+            }
+            return true;
+        }
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cur_off = match i64::try_from(offset + done) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            let n = unsafe {
+                libc::pread(
+                    self._dmabuf_fd.as_raw_fd(),
+                    dst[done..].as_mut_ptr().cast(),
+                    dst.len() - done,
+                    cur_off,
+                )
+            };
+            if n > 0 {
+                done += n as usize;
+            } else if n < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -4705,7 +4749,6 @@ impl WaylandClient {
                     dy
                 };
                 dmabuf.sync_from_host(dx, sync_y, dw, dh);
-                let src = dmabuf.slice();
                 for row in 0..(dh as usize) {
                     let y = (dy as usize) + row;
                     let src_y = if dmabuf.y_invert {
@@ -4715,11 +4758,10 @@ impl WaylandClient {
                     };
                     let src_off = offset + src_y * stride + (dx as usize) * 4;
                     let dst_off = y * dst_stride + (dx as usize) * 4;
-                    if src_off + copy_bytes <= src.len()
-                        && dst_off + copy_bytes <= frame.pixels.len()
+                    if dst_off + copy_bytes <= frame.pixels.len()
+                        && dmabuf.read_at(src_off, &mut frame.pixels[dst_off..dst_off + copy_bytes])
                     {
                         let dst_row = &mut frame.pixels[dst_off..dst_off + copy_bytes];
-                        dst_row.copy_from_slice(&src[src_off..src_off + copy_bytes]);
                         if dmabuf.swap_rb {
                             for px in dst_row.as_chunks_mut::<4>().0 {
                                 px.swap(0, 2);
@@ -9866,5 +9908,49 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         bridge.tx_data_cv.notify_all();
         writer_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_dmabuf_backing_unsealed_memfd_truncated_does_not_sigbus() {
+        let fd = unsafe {
+            let name = std::ffi::CString::new("unsealed-dmabuf").unwrap();
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC)
+        };
+        assert!(fd >= 0);
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let initial = vec![0xABu8; 4096];
+        let n = unsafe {
+            libc::pwrite(
+                owned.as_raw_fd(),
+                initial.as_ptr().cast(),
+                initial.len(),
+                0,
+            )
+        };
+        assert_eq!(n, 4096);
+
+        // Import DmabufBacking with no DRM node (unsealed fallback must NOT mmap).
+        let backing = DmabufBacking::import(
+            None,
+            owned,
+            0,
+            64,
+            64,
+            DRM_FORMAT_ARGB8888,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(
+            backing.ptr.is_null(),
+            "unsealed non-GEM fd must fall back to pread instead of mmap"
+        );
+        let mut out = vec![0u8; 16];
+        assert!(backing.read_at(0, &mut out));
+        assert_eq!(out, vec![0xABu8; 16]);
+
+        // Truncate to 0: reading must return false cleanly (no SIGBUS).
+        assert_eq!(unsafe { libc::ftruncate(backing._dmabuf_fd.as_raw_fd(), 0) }, 0);
+        assert!(!backing.read_at(0, &mut out));
     }
 }

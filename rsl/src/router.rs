@@ -590,6 +590,10 @@ impl RouteManager {
                                 if stop_thr.load(Ordering::Acquire) {
                                     break;
                                 }
+                                let Some(slot_guard) = ProxySlotGuard::try_acquire() else {
+                                    drop(client);
+                                    continue;
+                                };
                                 let _ = client.set_nonblocking(false);
                                 let _ = client.set_nodelay(true);
                                 let ep = endpoint.clone();
@@ -597,6 +601,7 @@ impl RouteManager {
                                 let _ = thread::Builder::new()
                                     .name("rsl-rt-proxy".to_owned())
                                     .spawn(move || {
+                                        let _slot = slot_guard;
                                         if target.is_tls
                                             && let Some(cfg) = tls_c
                                         {
@@ -649,9 +654,6 @@ fn proxy_tls_via_tunnel(
     endpoint: &TunnelEndpoint,
     tls_cfg: Arc<rustls::ServerConfig>,
 ) {
-    let Some(_slot) = ProxySlotGuard::try_acquire() else {
-        return;
-    };
     let Ok(mut tunnel) = TunnelStream::connect(endpoint) else {
         return;
     };
@@ -672,9 +674,6 @@ fn proxy_tcp_via_tunnel(
     port: u16,
     endpoint: &TunnelEndpoint,
 ) {
-    let Some(_slot) = ProxySlotGuard::try_acquire() else {
-        return;
-    };
     let Ok(mut tunnel) = TunnelStream::connect(endpoint) else {
         return;
     };

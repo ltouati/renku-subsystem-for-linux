@@ -324,6 +324,28 @@ pub fn is_safe_oci_tar_entry(entry: &str) -> bool {
     true
 }
 
+fn ensure_no_symlink_components(rootfs_dir: &Path, rel_dir: &str) -> anyhow::Result<PathBuf> {
+    let mut cur = rootfs_dir.to_path_buf();
+    for comp in Path::new(rel_dir).components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    bail!(
+                        "refusing OCI operation through symlink '{}'",
+                        cur.display()
+                    );
+                }
+            }
+            _ => bail!("unsafe relative path component in OCI layer: '{rel_dir}'"),
+        }
+    }
+    Ok(cur)
+}
+
 fn inspect_layer_and_apply_opaque_whiteouts(blob_path: &Path, rootfs_dir: &Path) -> anyhow::Result<()> {
     let out = Command::new("tar")
         .args(["-tf", &blob_path.to_string_lossy()])
@@ -342,6 +364,12 @@ fn inspect_layer_and_apply_opaque_whiteouts(blob_path: &Path, rootfs_dir: &Path)
         if !is_safe_oci_tar_entry(entry) {
             bail!("unsafe path in OCI layer tarball: '{raw_line}'");
         }
+        if let Some(parent) = Path::new(entry).parent()
+            && let Some(parent_str) = parent.to_str()
+            && !parent_str.is_empty()
+        {
+            let _ = ensure_no_symlink_components(rootfs_dir, parent_str)?;
+        }
         if entry == ".wh..wh..opq" || entry.ends_with("/.wh..wh..opq") {
             let rel_dir = entry
                 .strip_suffix("/.wh..wh..opq")
@@ -349,9 +377,9 @@ fn inspect_layer_and_apply_opaque_whiteouts(blob_path: &Path, rootfs_dir: &Path)
             let target_dir = if rel_dir.is_empty() {
                 rootfs_dir.to_path_buf()
             } else {
-                rootfs_dir.join(rel_dir)
+                ensure_no_symlink_components(rootfs_dir, rel_dir)?
             };
-            if target_dir.is_dir() {
+            if fs::symlink_metadata(&target_dir).is_ok_and(|m| m.file_type().is_dir()) {
                 for existing in fs::read_dir(&target_dir)? {
                     let p = existing?.path();
                     if let Ok(meta) = fs::symlink_metadata(&p) {
@@ -368,25 +396,58 @@ fn inspect_layer_and_apply_opaque_whiteouts(blob_path: &Path, rootfs_dir: &Path)
     Ok(())
 }
 
+fn build_oci_curl_args(extra: &[&str], url: &str, has_token: bool) -> Vec<String> {
+    let mut args = vec![
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
+        "--connect-timeout".to_string(),
+        "15".to_string(),
+    ];
+    for &a in extra {
+        args.push(a.to_string());
+    }
+    if has_token {
+        // Read Authorization header from stdin config (`-K -`) so bearer tokens never appear in argv.
+        args.push("-K".to_string());
+        args.push("-".to_string());
+    }
+    args.push(url.to_string());
+    args
+}
+
+fn spawn_curl_with_optional_token(
+    args: &[String],
+    token: Option<&str>,
+) -> anyhow::Result<std::process::Output> {
+    let mut cmd = Command::new("curl");
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if token.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().context("failed to spawn curl")?;
+    if let Some(tok) = token
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        use std::io::Write;
+        writeln!(stdin, "header = \"Authorization: Bearer {tok}\"")?;
+    }
+    child.wait_with_output().context("failed waiting for curl")
+}
+
 fn fetch_registry_token(img: &OciImageRef) -> anyhow::Result<Option<String>> {
     let ping_url = format!("https://{}/v2/", img.registry);
-    let out = Command::new("curl")
-        .args([
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "30",
-            "-sS",
-            "-D",
-            "-",
-            "-o",
-            "/dev/null",
-            &ping_url,
-        ])
-        .stdin(Stdio::null())
-        .output()
+    let ping_args = build_oci_curl_args(
+        &["--max-time", "30", "-sS", "-D", "-", "-o", "/dev/null"],
+        &ping_url,
+        false,
+    );
+    let out = spawn_curl_with_optional_token(&ping_args, None)
         .context("failed to run curl for OCI registry auth challenge")?;
     let headers = String::from_utf8_lossy(&out.stdout);
     let auth_line = headers
@@ -402,7 +463,11 @@ fn fetch_registry_token(img: &OciImageRef) -> anyhow::Result<Option<String>> {
     let realm = params
         .get("realm")
         .context("WWW-Authenticate Bearer missing realm")?;
-    if !realm.starts_with("https://") || realm.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+    if !realm.starts_with("https://")
+        || realm
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         bail!("refusing invalid/non-HTTPS OCI auth realm '{realm}'");
     }
     let mut token_url = format!("{realm}?scope=repository:{}:pull", img.repository);
@@ -413,19 +478,8 @@ fn fetch_registry_token(img: &OciImageRef) -> anyhow::Result<Option<String>> {
         token_url.push_str("&service=");
         token_url.push_str(svc);
     }
-    let tok_out = Command::new("curl")
-        .args([
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "30",
-            "-fsSL",
-            &token_url,
-        ])
-        .stdin(Stdio::null())
-        .output()
+    let tok_args = build_oci_curl_args(&["--max-time", "30", "-fsSL"], &token_url, false);
+    let tok_out = spawn_curl_with_optional_token(&tok_args, None)
         .context("failed to fetch OCI registry bearer token")?;
     if !tok_out.status.success() {
         bail!("OCI auth token request failed ({})", tok_out.status);
@@ -455,21 +509,9 @@ fn fetch_manifest_json(
         "application/vnd.oci.image.manifest.v1+json, ",
         "application/vnd.docker.distribution.manifest.v2+json"
     );
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "--proto",
-        "=https",
-        "-fsSL",
-        "-H",
-        &format!("Accept: {accept}"),
-    ]);
-    if let Some(tok) = token {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
-    }
-    cmd.arg(&url);
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
+    let accept_hdr = format!("Accept: {accept}");
+    let args = build_oci_curl_args(&["-fsSL", "-H", &accept_hdr], &url, token.is_some());
+    let out = spawn_curl_with_optional_token(&args, token)
         .context("failed to fetch OCI manifest")?;
     if !out.status.success() {
         bail!(
@@ -544,18 +586,12 @@ pub fn pull_oci_image_to_rootfs_tarball(
             "https://{}/v2/{}/blobs/{}",
             img.registry, img.repository, digest
         );
-        let mut cmd = Command::new("curl");
-        cmd.args(["--proto", "=https", "-fsSL", "-o"]);
-        cmd.arg(&blob_path);
-        if let Some(ref tok) = token {
-            cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
-        }
-        cmd.arg(&blob_url);
-        let status = cmd
-            .stdin(Stdio::null())
-            .status()
+        let blob_path_str = blob_path.to_string_lossy().into_owned();
+        let blob_args =
+            build_oci_curl_args(&["-fsSL", "-o", &blob_path_str], &blob_url, token.is_some());
+        let out = spawn_curl_with_optional_token(&blob_args, token.as_deref())
             .context("failed to download OCI layer blob")?;
-        if !status.success() {
+        if !out.status.success() {
             bail!("failed to download OCI layer {digest}");
         }
         verify_file_sha256(&blob_path, digest)?;
@@ -675,5 +711,50 @@ mod tests {
         assert!(is_safe_oci_tar_entry("etc/os-release"));
         assert!(!is_safe_oci_tar_entry("/etc/passwd"));
         assert!(!is_safe_oci_tar_entry("etc/../../escape"));
+    }
+
+    #[test]
+    fn test_opaque_whiteout_rejects_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let rootfs = dir.path().join("rootfs");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&outside, rootfs.join("escape")).unwrap();
+
+        // Build a malicious layer tarball containing `escape/.wh..wh..opq`.
+        let layer_src = dir.path().join("layer_src");
+        fs::create_dir_all(layer_src.join("escape")).unwrap();
+        fs::write(layer_src.join("escape/.wh..wh..opq"), b"").unwrap();
+        let blob = dir.path().join("layer.tar");
+        let st = Command::new("tar")
+            .args([
+                "-cf",
+                &blob.to_string_lossy(),
+                "-C",
+                &layer_src.to_string_lossy(),
+                "escape/.wh..wh..opq",
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let err = inspect_layer_and_apply_opaque_whiteouts(&blob, &rootfs).unwrap_err();
+        assert!(err.to_string().contains("symlink"));
+        assert!(victim.exists(), "host victim file must never be deleted");
+    }
+
+    #[test]
+    fn test_oci_curl_args_enforce_https_redirect_and_hide_token() {
+        let args = build_oci_curl_args(&["-fsSL"], "https://registry.example/v2/", true);
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["-K", "-"]));
+        assert!(
+            !args.iter().any(|a| a.contains("Authorization")),
+            "bearer token must never be passed on CLI argv"
+        );
     }
 }

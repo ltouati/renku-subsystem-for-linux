@@ -136,6 +136,8 @@ struct ActiveVm {
     vm: Box<dyn RunningVm>,
     agent_tx: AgentTx,
     agent_connected: Arc<AtomicBool>,
+    reader_stop: Arc<AtomicBool>,
+    reader_shutdown: AgentStream,
     reader_join: Option<JoinHandle<()>>,
     paused: bool,
     /// Set when the VM was auto-paused by the idle policy (as opposed to manual `rsl --pause`).
@@ -210,7 +212,7 @@ struct DaemonActor {
     balloon_reclaimed_mib: u32,
     notifier: Option<Arc<dyn NotificationSink>>,
     stopping: bool,
-    cmd_tx: mpsc::Sender<DaemonCmd>,
+    cmd_tx: mpsc::SyncSender<DaemonCmd>,
 }
 
 impl DaemonActor {
@@ -274,9 +276,12 @@ impl DaemonActor {
                     connect_and_handshake(&endpoint, &mut *active.vm, self.cfg.boot_timeout)
                 {
                     let reader_stream = stream.try_clone()?;
+                    let reader_shutdown = stream.try_clone()?;
                     let agent_tx = spawn_agent_writer(stream)?;
                     let connected = Arc::new(AtomicBool::new(true));
+                    let reader_stop = Arc::new(AtomicBool::new(false));
                     let conn_clone = Arc::clone(&connected);
+                    let stop_clone = Arc::clone(&reader_stop);
                     let sink = active.vm.port_sink();
                     let route_sink = active.vm.route_sink();
                     let cmd_tx = self.cmd_tx.clone();
@@ -293,12 +298,15 @@ impl DaemonActor {
                                 reserved_ports,
                                 active_distro,
                                 conn_clone,
+                                stop_clone,
                                 sink,
                                 route_sink,
                             );
                         })?;
                     active.agent_tx = agent_tx.clone();
                     active.agent_connected = connected;
+                    active.reader_stop = reader_stop;
+                    active.reader_shutdown = reader_shutdown;
                     active.reader_join = Some(reader_join);
                     self.mark_activity();
                     return Ok(agent_tx);
@@ -324,9 +332,12 @@ impl DaemonActor {
         };
 
         let reader_stream = stream.try_clone()?;
+        let reader_shutdown = stream.try_clone()?;
         let agent_tx = spawn_agent_writer(stream)?;
         let agent_connected = Arc::new(AtomicBool::new(true));
+        let reader_stop = Arc::new(AtomicBool::new(false));
         let conn_clone = Arc::clone(&agent_connected);
+        let stop_clone = Arc::clone(&reader_stop);
         let sink = vm.port_sink();
         let route_sink = vm.route_sink();
         let cmd_tx = self.cmd_tx.clone();
@@ -345,6 +356,7 @@ impl DaemonActor {
                     reserved_ports,
                     active_distro,
                     conn_clone,
+                    stop_clone,
                     sink,
                     route_sink,
                 );
@@ -355,6 +367,8 @@ impl DaemonActor {
             vm,
             agent_tx: agent_tx.clone(),
             agent_connected,
+            reader_stop,
+            reader_shutdown,
             reader_join: Some(reader_join),
             paused: false,
             auto_paused_since: None,
@@ -689,11 +703,13 @@ impl DaemonActor {
                 active.paused = false;
                 active.auto_paused_since = None;
             }
+            active.reader_stop.store(true, Ordering::Release);
             let _ = active.agent_tx.try_send(AgentWriteCmd::Shutdown);
             active.vm.wait_exit(SHUTDOWN_GRACE);
             if active.vm.is_alive() {
                 active.vm.kill();
             }
+            let _ = active.reader_shutdown.shutdown(Shutdown::Both);
             if let Some(j) = active.reader_join.take() {
                 let _ = j.join();
             }
@@ -1064,14 +1080,17 @@ fn connect_and_handshake(
 fn run_agent_reader(
     mut reader: AgentStream,
     vm_gen: u64,
-    cmd_tx: mpsc::Sender<DaemonCmd>,
+    cmd_tx: mpsc::SyncSender<DaemonCmd>,
     reserved_ports: Vec<u16>,
     active_distro: String,
     agent_connected: Arc<AtomicBool>,
+    reader_stop: Arc<AtomicBool>,
     port_sink: Option<Arc<dyn PortForwardSink>>,
     route_sink: Option<Arc<dyn RouteSink>>,
 ) {
-    while let Ok(Some(frame)) = read_frame(&mut reader) {
+    while !reader_stop.load(Ordering::Acquire)
+        && let Ok(Some(frame)) = read_frame(&mut reader)
+    {
         let (sid, rewritten, is_exit) = match frame {
             Frame::SessionOpened { id, ok, error } => {
                 (id, Frame::SessionOpened { id: 1, ok, error }, !ok)
@@ -1106,7 +1125,7 @@ fn run_agent_reader(
                 mem_used_mib,
                 mem_total_mib,
             } => {
-                let _ = cmd_tx.send(DaemonCmd::AgentResourceStats {
+                let _ = cmd_tx.try_send(DaemonCmd::AgentResourceStats {
                     cpu_pct_tenths,
                     mem_used_mib,
                     mem_total_mib,
@@ -1117,21 +1136,39 @@ fn run_agent_reader(
             _ => continue,
         };
 
-        let _ = cmd_tx.send(DaemonCmd::AgentSessionFrame {
+        let mut pending = DaemonCmd::AgentSessionFrame {
             sid,
             frame: rewritten,
             is_exit,
-        });
+        };
+        loop {
+            match cmd_tx.try_send(pending) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(cmd)) => {
+                    if reader_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    pending = cmd;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    reader_stop.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
     }
 
     agent_connected.store(false, Ordering::Release);
     if let Some(rsink) = route_sink.as_ref() {
         rsink.clear_routes();
     }
-    let _ = cmd_tx.send(DaemonCmd::AgentDisconnected { vm_gen });
+    if !reader_stop.load(Ordering::Acquire) {
+        let _ = cmd_tx.try_send(DaemonCmd::AgentDisconnected { vm_gen });
+    }
 }
 
-fn handle_client(mut reader: UnixStream, cmd_tx: mpsc::Sender<DaemonCmd>) {
+fn handle_client(mut reader: UnixStream, cmd_tx: mpsc::SyncSender<DaemonCmd>) {
     let Ok(writer_clone) = reader.try_clone() else {
         return;
     };
@@ -1328,7 +1365,7 @@ fn set_nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
 
 /// Running `rsld` background daemon instance.
 pub struct RslDaemon {
-    cmd_tx: mpsc::Sender<DaemonCmd>,
+    cmd_tx: mpsc::SyncSender<DaemonCmd>,
     stop: Arc<AtomicBool>,
     wake_tx: OwnedFd,
     socket_path: PathBuf,
@@ -1378,7 +1415,7 @@ impl RslDaemon {
             policy: cfg.idle_policy,
             stop_timeout: cfg.idle_stop_timeout,
         };
-        let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCmd>();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DaemonCmd>(1024);
         let actor = DaemonActor {
             cfg,
             idle_cfg: initial_idle_cfg,
@@ -1472,7 +1509,7 @@ fn run_accept_loop(
     listener: UnixListener,
     wake_rx: OwnedFd,
     stop: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<DaemonCmd>,
+    cmd_tx: mpsc::SyncSender<DaemonCmd>,
 ) {
     let active_clients = Arc::new(AtomicUsize::new(0));
     let mut pfds = [

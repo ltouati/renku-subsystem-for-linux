@@ -224,7 +224,10 @@ pub fn client_exec_to_writer<W: Write>(
     match read_frame(&mut s)? {
         Some(Frame::SessionOpened { ok: true, .. }) => {}
         Some(Frame::SessionOpened { ok: false, error, .. }) => {
-            anyhow::bail!("Failed to open remote session: {error}");
+            anyhow::bail!(
+                "Failed to open remote session: {}",
+                crate::sanitize_terminal_text(&error)
+            );
         }
         other => anyhow::bail!("Unexpected response to OpenSession: {other:?}"),
     }
@@ -291,7 +294,10 @@ pub fn client_exec_stdio(socket_path: &Path, mut req: ExecRequest, want_pty: boo
     match read_frame(&mut reader)? {
         Some(Frame::SessionOpened { ok: true, .. }) => {}
         Some(Frame::SessionOpened { ok: false, error, .. }) => {
-            anyhow::bail!("Failed to start Linux session: {error}");
+            anyhow::bail!(
+                "Failed to start Linux session: {}",
+                crate::sanitize_terminal_text(&error)
+            );
         }
         other => anyhow::bail!("Unexpected handshake reply: {other:?}"),
     }

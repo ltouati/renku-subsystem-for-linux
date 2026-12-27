@@ -136,6 +136,15 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Strip C0/C1 control characters (including ANSI ESC `\x1b` and `\r`) from untrusted guest
+/// error strings before printing them to a host terminal.
+#[must_use]
+pub fn sanitize_terminal_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
+
 pub struct ExecRequest {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -1084,5 +1093,16 @@ mod tests {
         let st = client_vm_control(&sock2, VmControlAction::Status).unwrap();
         assert_eq!(st.state, VmRunState::Paused);
         daemon2.stop();
+    }
+
+    #[test]
+    fn test_sanitize_terminal_text_strips_ansi_and_control_bytes() {
+        let dirty = "\x1b[31mERROR\x1b]0;pwn\x07\r\nok\tline\n";
+        let clean = sanitize_terminal_text(dirty);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\r'));
+        assert!(clean.contains("ERROR"));
+        assert!(clean.contains("ok\tline\n"));
     }
 }

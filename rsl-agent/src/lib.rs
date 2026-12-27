@@ -24,7 +24,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use rsl_proto::{
@@ -564,7 +564,9 @@ enum SessionStdin {
 struct ActiveSession {
     pid: i32,
     stdin: SessionStdin,
-    reaped: Arc<AtomicBool>,
+    /// Synchronizes `signal_session` / disconnect cleanup with `wait_and_finish` so
+    /// `child.wait()` never releases the PID before `reaped` is set to `true`.
+    reaped: Arc<Mutex<bool>>,
 }
 
 type FrameTx = mpsc::SyncSender<Frame>;
@@ -835,7 +837,9 @@ fn handle_connection_with_options(
     }
     drain_reaped_sessions(&mut sessions, &reaped_rx);
     for (_, sess) in sessions.drain() {
-        if !sess.reaped.load(Ordering::Acquire) {
+        if let Ok(reaped) = sess.reaped.lock()
+            && !*reaped
+        {
             unsafe {
                 libc::kill(-sess.pid, libc::SIGHUP);
                 libc::kill(-sess.pid, libc::SIGTERM);
@@ -1321,7 +1325,7 @@ fn spawn_piped_session(
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let reaped = Arc::new(AtomicBool::new(false));
+    let reaped = Arc::new(Mutex::new(false));
 
     sessions.insert(
         id,
@@ -1420,7 +1424,7 @@ fn spawn_pty_session(
     let pid = child.id() as i32;
     let master_arc = Arc::new(master);
     let master_for_reader = Arc::clone(&master_arc);
-    let reaped = Arc::new(AtomicBool::new(false));
+    let reaped = Arc::new(Mutex::new(false));
 
     sessions.insert(
         id,
@@ -1525,13 +1529,33 @@ fn wait_and_finish(
     out_thread: Option<thread::JoinHandle<()>>,
     err_thread: Option<thread::JoinHandle<()>>,
     writer: FrameTx,
-    reaped: Arc<AtomicBool>,
+    reaped: Arc<Mutex<bool>>,
     reaped_tx: mpsc::Sender<u32>,
 ) {
+    // Wait for child exit WITHOUT reaping the PID first (`WNOWAIT`), then mark `reaped = true`
+    // under the per-session lock before `child.wait()` releases the PID to the kernel.
+    #[cfg(target_os = "linux")]
+    {
+        let pid = child.id() as libc::id_t;
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &raw mut siginfo,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+    if let Ok(mut guard) = reaped.lock() {
+        *guard = true;
+    }
     let status = child.wait();
-    // Mark reaped immediately after wait() so a late `Frame::Signal` or disconnect cannot
-    // `kill(-pid)` an unrelated process if the kernel recycles the PID while draining I/O.
-    reaped.store(true, Ordering::Release);
     let _ = reaped_tx.send(id);
     // Always drain stdout/stderr/PTY readers BEFORE sending Exit so no output is lost.
     if let Some(t) = out_thread {
@@ -1603,9 +1627,17 @@ fn resize_session(sessions: &SessionTable, id: u32, rows: u16, cols: u16) {
     }
 }
 
+fn is_valid_session_signal(sig: i32) -> bool {
+    (1..=64).contains(&sig)
+}
+
 fn signal_session(sessions: &SessionTable, id: u32, sig: i32) {
+    if !is_valid_session_signal(sig) {
+        return;
+    }
     if let Some(sess) = sessions.get(&id)
-        && !sess.reaped.load(Ordering::Acquire)
+        && let Ok(reaped) = sess.reaped.lock()
+        && !*reaped
     {
         unsafe {
             libc::kill(-sess.pid, sig);
@@ -2060,5 +2092,15 @@ mod tests {
             "--enable-unsafe-swiftshader".to_string(),
         ];
         assert_eq!(augment_browser_gpu_args(&custom, false, false), custom);
+    }
+
+    #[test]
+    fn test_is_valid_session_signal_bounds() {
+        assert!(!is_valid_session_signal(0));
+        assert!(!is_valid_session_signal(-1));
+        assert!(!is_valid_session_signal(65));
+        assert!(is_valid_session_signal(libc::SIGINT));
+        assert!(is_valid_session_signal(libc::SIGTERM));
+        assert!(is_valid_session_signal(64));
     }
 }

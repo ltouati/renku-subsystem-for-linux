@@ -863,7 +863,7 @@ pub fn ensure_disk_provisioned(cfg: &ProvisionConfig) -> anyhow::Result<Provisio
         {
             let _ = f.take(4096).read_to_end(&mut msg_bytes);
         }
-        let msg = String::from_utf8_lossy(&msg_bytes);
+        let msg = crate::sanitize_terminal_text(&String::from_utf8_lossy(&msg_bytes));
         bail!("guest bootstrap failed: {}", msg.trim());
     }
     let ok_marker = stage_dir.join(".provision_ok");
