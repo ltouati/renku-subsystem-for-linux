@@ -30,22 +30,37 @@ const VIDEO_VERIFIER_YUYV_PATTERN: [u8; 4] = [0x5A, 0x80, 0xA5, 0x80];
 /// Deterministic 48 kHz stereo S16LE PCM frame `[L_lo, L_hi, R_lo, R_hi]`.
 const AUDIO_IN_VERIFIER_PCM_PATTERN: [u8; 4] = [0x34, 0x12, 0x78, 0x56];
 
+enum LogMsg {
+    Line(String),
+    Flush(mpsc::SyncSender<()>),
+}
+
 #[derive(Clone)]
 struct SharedLog {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<LogMsg>,
 }
 
 impl SharedLog {
     fn open(path: &str) -> Self {
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<LogMsg>();
         let mut file = File::create(path).ok();
         let _ = thread::Builder::new()
             .name("gui-verifier-log".into())
             .spawn(move || {
-                while let Ok(line) = rx.recv() {
-                    if let Some(ref mut f) = file {
-                        let _ = writeln!(f, "{line}");
-                        let _ = f.flush();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LogMsg::Line(line) => {
+                            if let Some(ref mut f) = file {
+                                let _ = writeln!(f, "{line}");
+                                let _ = f.flush();
+                            }
+                        }
+                        LogMsg::Flush(ack) => {
+                            if let Some(ref mut f) = file {
+                                let _ = f.flush();
+                            }
+                            let _ = ack.send(());
+                        }
                     }
                 }
             });
@@ -53,7 +68,14 @@ impl SharedLog {
     }
 
     fn write_line(&self, line: &str) {
-        let _ = self.tx.send(line.to_owned());
+        let _ = self.tx.send(LogMsg::Line(line.to_owned()));
+    }
+
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
     }
 }
 
@@ -347,6 +369,7 @@ fn main() {
     if let Some(ref mut vb) = _video_bridge {
         vb.stop();
     }
+    log.flush();
     let _ = fs::remove_file(&path);
     process::exit(if got_create && got_frame && got_destroy {
         0

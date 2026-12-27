@@ -8,7 +8,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -309,6 +309,17 @@ impl ClientStream {
             }
             Self::Tcp(s) => {
                 let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Unix(s) => {
+                let _ = s.set_write_timeout(dur);
+            }
+            Self::Tcp(s) => {
+                let _ = s.set_write_timeout(dur);
             }
         }
     }
@@ -716,7 +727,8 @@ struct SessionLifecycle {
 pub struct GuiSession {
     endpoint: ListenEndpoint,
     backend: Arc<dyn GuiBackend>,
-    cmd_tx: mpsc::Sender<SessionCmd>,
+    cmd_tx: mpsc::SyncSender<SessionCmd>,
+    active_conn_fd: AtomicI32,
     screen_w: AtomicU32,
     screen_h: AtomicU32,
     stop: AtomicBool,
@@ -764,7 +776,7 @@ impl GuiSession {
         scanout_sock_override: Option<PathBuf>,
         video_scanouts: Option<Arc<VideoScanoutRegistry>>,
     ) -> Arc<Self> {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCmd>();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<SessionCmd>(512);
         let actor_backend = Arc::clone(&backend);
         let actor_thread = thread::Builder::new()
             .name("rsl-gui-state".into())
@@ -776,6 +788,7 @@ impl GuiSession {
             endpoint,
             backend,
             cmd_tx,
+            active_conn_fd: AtomicI32::new(-1),
             screen_w: AtomicU32::new(1920),
             screen_h: AtomicU32::new(1080),
             stop: AtomicBool::new(false),
@@ -816,7 +829,15 @@ impl GuiSession {
     /// Signal stop, interrupt active client socket, and join the listener and state actor threads.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.cmd_tx.send(SessionCmd::ShutdownActive);
+        let fd = self.active_conn_fd.swap(-1, Ordering::AcqRel);
+        if fd >= 0 {
+            // Shut down the active client fd directly so `server_loop` unblocks immediately
+            // even if `SessionActor` is blocked in a slow write on a wedged guest socket.
+            unsafe {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+        let _ = self.cmd_tx.try_send(SessionCmd::ShutdownActive);
         let server_h = self
             .lifecycle
             .lock()
@@ -853,7 +874,9 @@ impl GuiSession {
                             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                         );
                     }
+                    self.active_conn_fd.store(stream.raw_fd(), Ordering::Release);
                     self.handle_connection(conn_id, stream, &mut shm);
+                    self.active_conn_fd.store(-1, Ordering::Release);
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                     if self
                         .cmd_tx
@@ -894,6 +917,7 @@ impl GuiSession {
         let Ok(writer) = stream.try_clone() else {
             return;
         };
+        writer.set_write_timeout(Some(Duration::from_secs(2)));
         let _ = self.cmd_tx.send(SessionCmd::Connected { conn_id, writer });
         let _ = self.cmd_tx.send(SessionCmd::SyncKeymap {
             force: true,
@@ -1173,7 +1197,7 @@ impl GuiEventHandler for Arc<GuiSession> {
     fn on_pointer_enter(&self, wid: u32, x: f32, y: f32) {
         let _ = self
             .cmd_tx
-            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerEnter {
+            .try_send(SessionCmd::SendHostMsg(GuiHostMsg::PointerEnter {
                 window_id: wid,
                 x,
                 y,
@@ -1183,7 +1207,7 @@ impl GuiEventHandler for Arc<GuiSession> {
     fn on_pointer_leave(&self, wid: u32, _x: f32, _y: f32) {
         let _ = self
             .cmd_tx
-            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerLeave {
+            .try_send(SessionCmd::SendHostMsg(GuiHostMsg::PointerLeave {
                 window_id: wid,
             }));
     }
@@ -1191,7 +1215,7 @@ impl GuiEventHandler for Arc<GuiSession> {
     fn on_pointer_motion(&self, wid: u32, x: f32, y: f32) {
         let _ = self
             .cmd_tx
-            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerMotion {
+            .try_send(SessionCmd::SendHostMsg(GuiHostMsg::PointerMotion {
                 window_id: wid,
                 x,
                 y,
@@ -1201,7 +1225,7 @@ impl GuiEventHandler for Arc<GuiSession> {
     fn on_pointer_wheel(&self, wid: u32, dx: f32, dy: f32) {
         let _ = self
             .cmd_tx
-            .send(SessionCmd::SendHostMsg(GuiHostMsg::PointerWheel {
+            .try_send(SessionCmd::SendHostMsg(GuiHostMsg::PointerWheel {
                 window_id: wid,
                 dx,
                 dy,

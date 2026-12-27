@@ -85,7 +85,7 @@ impl Write for AgentStream {
     }
 }
 
-type ClientTx = mpsc::Sender<Frame>;
+type ClientTx = mpsc::SyncSender<Frame>;
 
 enum AgentWriteCmd {
     Send(Frame),
@@ -118,7 +118,7 @@ fn spawn_agent_writer(mut stream: AgentStream) -> io::Result<AgentTx> {
 }
 
 fn spawn_client_writer(mut stream: UnixStream) -> io::Result<ClientTx> {
-    let (tx, rx) = mpsc::channel::<Frame>();
+    let (tx, rx) = mpsc::sync_channel::<Frame>(512);
     thread::Builder::new()
         .name("rsld-client-tx".to_string())
         .spawn(move || {
@@ -700,7 +700,7 @@ impl DaemonActor {
         }
         // Fail any lingering routed sessions cleanly.
         for (_, client_tx) in self.router.drain() {
-            let _ = client_tx.send(Frame::Exit { id: 1, code: 1 });
+            let _ = client_tx.try_send(Frame::Exit { id: 1, code: 1 });
         }
         self.idle_since = None;
         was_active
@@ -872,9 +872,9 @@ impl DaemonActor {
                                 cwd,
                                 pty,
                             };
-                            if agent_tx.send(AgentWriteCmd::Send(fwd)).is_err() {
+                            if agent_tx.try_send(AgentWriteCmd::Send(fwd)).is_err() {
                                 self.router.remove(&sid);
-                                let _ = reply.send(Err("agent writer closed".to_string()));
+                                let _ = reply.send(Err("agent writer saturated or closed".to_string()));
                             } else {
                                 let _ = reply.send(Ok((sid, agent_tx)));
                             }
@@ -905,10 +905,23 @@ impl DaemonActor {
                     } else {
                         self.router.get(&sid).cloned()
                     };
-                    if let Some(client_tx) = client_opt {
-                        let _ = client_tx.send(frame);
+                    let mut evicted = false;
+                    if let Some(client_tx) = client_opt
+                        && client_tx.try_send(frame).is_err()
+                        && !is_exit
+                    {
+                        // Stalled or disconnected client: evict route so DaemonActor never
+                        // blocks and rsld memory stays strictly bounded.
+                        self.router.remove(&sid);
+                        if let Some(active) = self.vm_state.as_ref() {
+                            let _ = active.agent_tx.try_send(AgentWriteCmd::Send(Frame::Signal {
+                                id: sid,
+                                sig: libc::SIGHUP,
+                            }));
+                        }
+                        evicted = true;
                     }
-                    if is_exit {
+                    if is_exit || evicted {
                         self.check_mark_idle();
                     }
                 }
@@ -946,7 +959,7 @@ impl DaemonActor {
                             format!("{distro} agent connection closed unexpectedly."),
                         );
                         for (_, client_tx) in self.router.drain() {
-                            let _ = client_tx.send(Frame::Exit { id: 1, code: 1 });
+                            let _ = client_tx.try_send(Frame::Exit { id: 1, code: 1 });
                         }
                     }
                 }

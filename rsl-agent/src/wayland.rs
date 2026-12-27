@@ -425,18 +425,26 @@ static NEXT_CLIENT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 struct ClientEventTx {
     id: u64,
-    tx: mpsc::Sender<GuiHostMsg>,
+    tx: mpsc::SyncSender<GuiHostMsg>,
     wake_tx: Arc<OwnedFd>,
 }
 
 impl ClientEventTx {
     fn push(&self, msg: GuiHostMsg) -> bool {
-        if self.tx.send(msg).is_err() {
-            return false;
+        match self.tx.try_send(msg) {
+            Ok(()) => {
+                let b = [1u8];
+                let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
+                true
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                // Client is alive but temporarily saturated; drop overflow event and nudge wake fd.
+                let b = [1u8];
+                let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
+                true
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
         }
-        let b = [1u8];
-        let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
-        true
     }
 }
 
@@ -452,7 +460,7 @@ impl ClientEventRx {
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(512);
         let id = NEXT_CLIENT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
         Ok((
             ClientEventTx {
@@ -738,7 +746,8 @@ struct SharedHostBridge {
     tx_space_cv: Condvar,
     screen_w: AtomicU32,
     screen_h: AtomicU32,
-    ctrl_tx: mpsc::Sender<BridgeCtrlCmd>,
+    ctrl_tx: mpsc::SyncSender<BridgeCtrlCmd>,
+    ctrl_thread: Mutex<Option<JoinHandle<()>>>,
     ivshmem: Mutex<Option<IvshmemRing>>,
     host_shm_size: AtomicU32,
     host_supports_ack: AtomicBool,
@@ -761,12 +770,13 @@ impl SharedHostBridge {
         stop: Arc<AtomicBool>,
         ivshmem: Option<IvshmemRing>,
     ) -> Arc<Self> {
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<BridgeCtrlCmd>();
-        let _ = thread::Builder::new()
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<BridgeCtrlCmd>(1024);
+        let ctrl_thread = thread::Builder::new()
             .name("rsl-wl-ctrl".into())
             .spawn(move || {
                 BridgeControlActor::new().run(ctrl_rx);
-            });
+            })
+            .ok();
         Arc::new(Self {
             endpoint,
             connect_lock: Mutex::new(()),
@@ -780,6 +790,7 @@ impl SharedHostBridge {
             screen_w: AtomicU32::new(1920),
             screen_h: AtomicU32::new(1080),
             ctrl_tx,
+            ctrl_thread: Mutex::new(ctrl_thread),
             ivshmem: Mutex::new(ivshmem),
             host_shm_size: AtomicU32::new(0),
             host_supports_ack: AtomicBool::new(false),
@@ -1094,9 +1105,14 @@ impl SharedHostBridge {
     }
 
     fn notify_stop(&self) {
-        let _ = self.ctrl_tx.send(BridgeCtrlCmd::Stop);
+        let _ = self.ctrl_tx.try_send(BridgeCtrlCmd::Stop);
         self.tx_data_cv.notify_all();
         self.tx_space_cv.notify_all();
+        if let Ok(mut slot) = self.ctrl_thread.lock()
+            && let Some(h) = slot.take()
+        {
+            let _ = h.join();
+        }
     }
 
     fn alloc_window_id(&self) -> u32 {
@@ -1306,7 +1322,7 @@ impl SharedHostBridge {
                     if let Some(wid) = target_id {
                         let _ = self
                             .ctrl_tx
-                            .send(BridgeCtrlCmd::RouteWindowEvent(wid, msg));
+                            .try_send(BridgeCtrlCmd::RouteWindowEvent(wid, msg));
                     }
                 }
                 Err(e) => {
