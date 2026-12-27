@@ -84,3 +84,53 @@ Evaluate every touched module and interface against these three pillars — bala
      - Concrete failure scenario & **blast radius**
      - Minimal code fix or diff
    - End with a concise **Verification Checklist** distinguishing what is already verified vs what must be tested before merging.
+
+## Idiomatic Rust Patterns (adapted from `leonardomso/rust-skills`)
+
+When reviewing Rust code in RSL, cite the rule ID below alongside the finding whenever a pattern is violated. Priority order: **CRITICAL > HIGH > MEDIUM**.
+
+### Ownership, Borrowing & Shared State (CRITICAL)
+- **`own-ownership-and-channels`**: Prefer exclusive ownership (`&mut self`, `Box<dyn Trait>`, single-owner actor threads) and bounded channels (`mpsc::sync_channel`) over shared mutable cells (`Arc<Mutex<T>>`, `Arc<RwLock<T>>`, `Rc<RefCell<T>>`) whenever cross-thread mutation can be serialized by message passing.
+- **`own-borrow-over-clone`**: Borrow with `&T` and clone only to store, send across threads, or share via `Arc` — never `.clone()` merely to satisfy the borrow checker.
+- **`own-slice-over-vec`**: Accept `&[T]`, `&str`, and `&Path` in parameters rather than `&Vec<T>`, `&String`, or `&PathBuf`.
+- **`own-cow-conditional` / `own-move-large`**: Use `Cow<'a, T>` for conditional allocation; move or `Box` large structs/variants (`mem-box-large-variant`) instead of copying them.
+- **`own-copy-small` / `own-lifetime-elision`**: Derive `Copy` for small plain-data structs; rely on lifetime elision unless explicit lifetimes are required.
+
+### Error Handling & Anti-Patterns (CRITICAL)
+- **`err-no-unwrap-prod` / `err-expect-bugs-only` / `err-result-over-panic`**: Propagate recoverable errors (I/O, guest/peer input, IPC, disk) with `?` and `Result<T, E>`; keep `.unwrap()` out of production paths and reserve `.expect("invariant")` for impossible internal bugs.
+- **`err-context-chain` / `err-from-impl`**: Attach `.context()` / `.with_context()` at boundaries and implement `From<E>` for clean `?` propagation.
+- **`anti-empty-catch`**: Never silently swallow errors with `let _ = ...` unless failure is genuinely benign and explicitly justified (e.g., best-effort cleanup or wakeup pipe write).
+- **`anti-over-abstraction`**: Start concrete; introduce traits/generics only when a second real implementor or test seam justifies it.
+
+### Memory & Hot-Path Discipline (CRITICAL)
+- **`mem-with-capacity` / `mem-reuse-collections`**: Pre-allocate with `with_capacity()` when size is known; `.clear()` and reuse scratch buffers in hot loops (VMEXIT, frame blitting, protocol framing).
+- **`mem-write-over-format` / `mem-avoid-format`**: Avoid `format!()` in hot paths and loops; write into a reused buffer with `write!()` or use `&'static str`.
+- **`mem-take-replace`**: Use `std::mem::take` / `std::mem::replace` to move values out of `&mut self` without cloning.
+- **`mem-drop-order`**: Audit drop order explicitly (struct fields drop top-to-bottom, locals in reverse) — critical for `Machine`/`GuestMemoryMmap`/IVSHMEM/FFI handles and thread joins.
+- **`mem-assert-type-size` / `const-block`**: Use `const { assert!(size_of::<T>() == ...) }` to lock ABI-critical `#[repr(C)]` struct sizes at compile time.
+
+### Unsafe Code & FFI (CRITICAL)
+- **`unsafe-safety-comment` / `doc-safety-section`**: Every `unsafe { ... }` block requires a `// SAFETY:` comment justifying the upheld invariants; every `unsafe fn` requires a `# Safety` doc section.
+- **`unsafe-minimize-scope`**: Keep `unsafe` blocks tight around the exact unsafe operation, not surrounding safe logic.
+- **`unsafe-sound-abstractions`**: No safe function may cause UB for any input (including malicious guest inputs or raw FDs).
+- **`unsafe-maybeuninit`**: Use `MaybeUninit<T>` instead of `mem::zeroed()` for types with validity invariants.
+- **`unsafe-send-sync-manual`**: Document thread-safety invariants on every manual `unsafe impl Send`/`Sync`; never add `Sync` if `&mut self` + `Send` suffices.
+
+### Concurrency, Channels & Atomics (HIGH)
+- **`async-bounded-channel`**: Always use bounded channels (`mpsc::sync_channel(N)`) on untrusted or producer/consumer boundaries so a stalled peer cannot cause unbounded host/guest OOM; use `try_send` where blocking would deadlock a supervisor or UI looper, and blocking `send` for guaranteed shutdown signals when the receiver never blocks.
+- **`conc-atomic-ordering`**: Use the weakest *correct* memory `Ordering` (`Acquire`/`Release`/`AcqRel` for state publication, `Relaxed` for pure counters) — avoid cargo-cult `SeqCst`.
+- **`conc-scoped-threads` / `conc-thread-local`**: Use `std::thread::scope` for short-lived stack borrows; prefer `thread_local!` over `static mut`.
+- **`api-avoid-statics`**: Pass state explicitly instead of hiding mutable state in global `static` items.
+
+### Numeric, Type Safety & API Design (HIGH / MEDIUM)
+- **`num-overflow-explicit` / `num-saturating-clamp`**: Use `checked_*`, `saturating_*`, `wrapping_*`, and `.clamp()` explicitly on all guest-controlled lengths, offsets, strides, and dimensions.
+- **`num-cast-try-from` / `num-nonzero`**: Prefer `From`/`TryFrom` over unchecked `as` narrowing casts; use `NonZero*` where zero is invalid.
+- **`api-parse-dont-validate` / `type-no-stringly` / `type-newtype-ids`**: Parse untrusted inputs into validated types/enums once at the boundary; avoid stringly-typed APIs and wrap raw IDs/handles (`OwnedFd`, newtypes) instead of passing raw `i32`/`u32` where misuse causes FD-reuse or type confusion.
+- **`api-must-use` / `api-sans-io`**: Mark constructors and pure/fallible builders `#[must_use]`; accept `impl Read`/`impl Write` over concrete files where testable.
+- **`trait-dyn-vs-generic` / `closure-fn-trait-bounds`**: Prefer generics/`impl Trait` on hot paths and `dyn Trait` for runtime polymorphism; require the least restrictive closure bound (`FnOnce` ⊇ `FnMut` ⊇ `Fn`).
+
+### Pattern Matching, Collections, Performance & Linting (MEDIUM)
+- **`pat-let-else` / `pat-matches-macro` / `pat-exhaustive-enum`**: Use `let ... else` for early returns, `matches!()` for boolean checks, and exhaustive `match` on owned enums (avoid `_ =>` hiding new variants).
+- **`perf-iter-over-index` / `perf-io-buffering` / `coll-set-membership`**: Prefer iterators over `0..len` indexing, wrap small repeated reads/writes in `BufReader`/`BufWriter`, and use `HashSet`/`BTreeSet` over linear `Vec::contains`.
+- **`lint-expect-over-allow`**: Prefer `#[expect(lint, reason = "...")]` over bare `#[allow(...)]` where supported so stale suppressions are caught automatically.
+- **`obs-no-sensitive-data` / `obs-log-overhead`**: Never log credentials/clipboard/PII raw; avoid per-event allocations in hot-path logging.
