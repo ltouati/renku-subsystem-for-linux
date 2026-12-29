@@ -512,8 +512,39 @@ fn run_platform(cli: CliArgs) {
     static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
     // Async-signal-safe: only sets an atomic flag; watcher thread calls `backend.quit()`.
+    static SIG_WAKE_WRITE_FD: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(-1);
+
+    fn wake_sig_watcher() {
+        let fd = SIG_WAKE_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+
     extern "C" fn on_signal(_sig: libc::c_int) {
         SIGNAL_STOP.store(true, Ordering::SeqCst);
+        wake_sig_watcher();
+    }
+
+    let mut wake_fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } == 0 {
+        for fd in wake_fds {
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+                let fdfl = libc::fcntl(fd, libc::F_GETFD);
+                if fdfl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        SIG_WAKE_WRITE_FD.store(wake_fds[1], Ordering::Release);
     }
 
     unsafe {
@@ -526,6 +557,7 @@ fn run_platform(cli: CliArgs) {
     let done = Arc::new(AtomicBool::new(false));
     let watch_backend = Arc::clone(&backend);
     let watch_done = Arc::clone(&done);
+    let wake_read_fd = wake_fds[0];
     let sig_watcher = thread::Builder::new()
         .name("rsl-gui-sig".into())
         .spawn(move || {
@@ -534,7 +566,27 @@ fn run_platform(cli: CliArgs) {
                     watch_backend.quit();
                     break;
                 }
-                thread::sleep(Duration::from_millis(25));
+                if wake_read_fd >= 0 {
+                    let mut pfd = libc::pollfd {
+                        fd: wake_read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let mut drain = [0u8; 32];
+                        while unsafe {
+                            libc::read(
+                                wake_read_fd,
+                                drain.as_mut_ptr().cast::<libc::c_void>(),
+                                drain.len(),
+                            )
+                        } > 0
+                        {}
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(250));
+                }
             }
         })
         .ok();
@@ -622,6 +674,7 @@ fn run_platform(cli: CliArgs) {
     });
     backend.run_event_loop(handler);
     done.store(true, Ordering::Release);
+    wake_sig_watcher();
     if let Some(ref mut ab) = audio_bridge {
         ab.stop();
     }
@@ -643,6 +696,13 @@ fn run_platform(cli: CliArgs) {
     session.stop();
     if let Some(h) = sig_watcher {
         let _ = h.join();
+    }
+    if wake_fds[0] >= 0 {
+        SIG_WAKE_WRITE_FD.store(-1, Ordering::Release);
+        unsafe {
+            libc::close(wake_fds[0]);
+            libc::close(wake_fds[1]);
+        }
     }
 }
 

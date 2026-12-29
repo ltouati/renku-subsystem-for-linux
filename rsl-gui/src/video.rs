@@ -39,7 +39,6 @@ pub struct VideoCaptureBridge {
 impl VideoCaptureBridge {
     pub fn start(socket_path: PathBuf, mut source: Box<dyn VideoSource>) -> io::Result<Self> {
         let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
-        listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
@@ -49,11 +48,13 @@ impl VideoCaptureBridge {
                 while !stop_c.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if stop_c.load(Ordering::Acquire) {
+                                drop(stream);
+                                break;
+                            }
                             Self::handle_client(stream, source.as_mut(), &stop_c);
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
-                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -135,6 +136,7 @@ impl VideoCaptureBridge {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.socket_path);
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }

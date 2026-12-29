@@ -414,7 +414,6 @@ impl InteropServer {
         executor: Arc<dyn HostInteropExecutor>,
     ) -> io::Result<Self> {
         let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
-        listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
@@ -426,6 +425,10 @@ impl InteropServer {
                 while !stop_c.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if stop_c.load(Ordering::Acquire) {
+                                drop(stream);
+                                break;
+                            }
                             if active_workers.load(Ordering::Acquire)
                                 >= MAX_CONCURRENT_INTEROP_WORKERS
                             {
@@ -447,9 +450,7 @@ impl InteropServer {
                                 // `guard` is dropped here if spawn failed, decrementing `active_workers`.
                             }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(15));
-                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -474,6 +475,7 @@ impl InteropServer {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.socket_path);
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
@@ -546,7 +548,6 @@ impl SshAgentHostBridge {
         target_override: Option<PathBuf>,
     ) -> io::Result<Self> {
         let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
-        listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
@@ -558,6 +559,10 @@ impl SshAgentHostBridge {
                 while !stop_c.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((guest_stream, _)) => {
+                            if stop_c.load(Ordering::Acquire) {
+                                drop(guest_stream);
+                                break;
+                            }
                             if active_workers.load(Ordering::Acquire)
                                 >= MAX_CONCURRENT_INTEROP_WORKERS
                             {
@@ -575,9 +580,7 @@ impl SshAgentHostBridge {
                                     Self::proxy_connection(guest_stream, target.as_deref());
                                 });
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
-                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -615,6 +618,7 @@ impl SshAgentHostBridge {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.socket_path);
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }

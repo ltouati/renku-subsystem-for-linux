@@ -367,7 +367,6 @@ impl GuiListener {
         match endpoint {
             ListenEndpoint::Unix(path) => {
                 let listener = rsl_proto::bind_private_unix_listener(path)?;
-                listener.set_nonblocking(true)?;
                 Ok(Self::Unix {
                     listener,
                     path: path.clone(),
@@ -375,9 +374,15 @@ impl GuiListener {
             }
             ListenEndpoint::Tcp(port) => {
                 let listener = TcpListener::bind(("127.0.0.1", *port))?;
-                listener.set_nonblocking(true)?;
                 Ok(Self::Tcp(listener))
             }
+        }
+    }
+
+    fn local_tcp_port(&self) -> u16 {
+        match self {
+            Self::Unix { .. } => 0,
+            Self::Tcp(l) => l.local_addr().map(|a| a.port()).unwrap_or(0),
         }
     }
 
@@ -726,6 +731,7 @@ struct SessionLifecycle {
 /// Core `rsl-gui` host session coordinating the native `GuiBackend` and the guest Wayland bridge.
 pub struct GuiSession {
     endpoint: ListenEndpoint,
+    bound_tcp_port: std::sync::atomic::AtomicU16,
     backend: Arc<dyn GuiBackend>,
     cmd_tx: mpsc::SyncSender<SessionCmd>,
     active_shutdown: Mutex<Option<ClientStream>>,
@@ -786,6 +792,7 @@ impl GuiSession {
             .ok();
         Arc::new(Self {
             endpoint,
+            bound_tcp_port: std::sync::atomic::AtomicU16::new(0),
             backend,
             cmd_tx,
             active_shutdown: Mutex::new(None),
@@ -809,6 +816,8 @@ impl GuiSession {
     /// Start the background listener thread (called from `on_ready` or directly in tests).
     pub fn start_server(self: &Arc<Self>) -> io::Result<()> {
         let listener = GuiListener::bind(&self.endpoint)?;
+        self.bound_tcp_port
+            .store(listener.local_tcp_port(), Ordering::Release);
         let shm = self
             .lifecycle
             .lock()
@@ -829,6 +838,18 @@ impl GuiSession {
     /// Signal stop, interrupt active client socket, and join the listener and state actor threads.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        match &self.endpoint {
+            ListenEndpoint::Unix(path) => {
+                let _ = UnixStream::connect(path);
+            }
+            ListenEndpoint::Tcp(port) => {
+                let p = self.bound_tcp_port.load(Ordering::Acquire);
+                let target = if p != 0 { p } else { *port };
+                if target != 0 {
+                    let _ = TcpStream::connect(("127.0.0.1", target));
+                }
+            }
+        }
         if let Ok(mut slot) = self.active_shutdown.lock()
             && let Some(stream) = slot.take()
         {
@@ -861,6 +882,10 @@ impl GuiSession {
         while !self.stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok(stream) => {
+                    if self.stop.load(Ordering::SeqCst) {
+                        drop(stream);
+                        break;
+                    }
                     let conn_id = next_conn_id;
                     next_conn_id = next_conn_id.wrapping_add(1).max(1);
                     let rcvbuf: libc::c_int = 262_144;
@@ -894,9 +919,6 @@ impl GuiSession {
                         let _ = reply_rx.recv();
                     }
                     self.backend.destroy_all_windows();
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => break,
