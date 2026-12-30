@@ -287,6 +287,11 @@ pub mod renku {
             out_stride: *mut u32,
         ) -> usize;
         fn be_app_create(cb: BeCallbacks) -> *mut BeAppHandle;
+        fn be_app_create_with_sig(
+            cb: BeCallbacks,
+            app_sig: *const c_char,
+            is_app_worker: u8,
+        ) -> *mut BeAppHandle;
         fn be_app_run(app: *mut BeAppHandle);
         fn be_app_quit(app: *mut BeAppHandle);
         fn be_app_destroy(app: *mut BeAppHandle);
@@ -655,6 +660,8 @@ pub mod renku {
         // Guards the raw `BeAppHandle*` across concurrent worker threads so `be_app_destroy`
         // cannot race with an in-flight FFI call after `be_app_run` returns.
         app: RwLock<Option<usize>>,
+        app_signature: Option<String>,
+        is_app_worker: bool,
     }
 
     impl RenkuBackend {
@@ -662,6 +669,17 @@ pub mod renku {
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
                 app: RwLock::new(None),
+                app_signature: None,
+                is_app_worker: false,
+            })
+        }
+
+        #[must_use]
+        pub fn new_with_signature(app_signature: String, is_app_worker: bool) -> Arc<Self> {
+            Arc::new(Self {
+                app: RwLock::new(None),
+                app_signature: Some(app_signature),
+                is_app_worker,
             })
         }
 
@@ -695,7 +713,17 @@ pub mod renku {
                 on_file_drop: cb_file_drop,
                 on_rsl_cli_action: cb_rsl_cli_action,
             };
-            let handle = unsafe { be_app_create(cbs) };
+            let c_sig = self
+                .app_signature
+                .as_deref()
+                .and_then(|s| CString::new(s).ok());
+            let handle = if let Some(ref sig) = c_sig {
+                unsafe {
+                    be_app_create_with_sig(cbs, sig.as_ptr(), u8::from(self.is_app_worker))
+                }
+            } else {
+                unsafe { be_app_create(cbs) }
+            };
             if let Ok(mut guard) = self.app.write() {
                 *guard = (!handle.is_null()).then_some(handle as usize);
             }

@@ -22,6 +22,8 @@ struct CliArgs {
     deskbar: bool,
     no_clipboard: bool,
     tray_addon: Option<PathBuf>,
+    app_worker: Option<PathBuf>,
+    app_key: Option<String>,
 }
 
 fn parse_args() -> CliArgs {
@@ -39,6 +41,8 @@ fn parse_args() -> CliArgs {
     let mut deskbar = false;
     let mut no_clipboard = false;
     let mut tray_addon: Option<PathBuf> = None;
+    let mut app_worker: Option<PathBuf> = None;
+    let mut app_key: Option<String> = None;
 
     let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
@@ -96,6 +100,16 @@ fn parse_args() -> CliArgs {
                     tray_addon = Some(PathBuf::from(p));
                 }
             }
+            "--app-worker" => {
+                if let Some(p) = args.next() {
+                    app_worker = Some(PathBuf::from(p));
+                }
+            }
+            "--app-key" => {
+                if let Some(k) = args.next() {
+                    app_key = Some(k);
+                }
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: rsl-gui [--unix <socket_path> | --tcp <port>] \
@@ -118,9 +132,13 @@ fn parse_args() -> CliArgs {
         daemon_sock = Some(PathBuf::from(DEFAULT_DAEMON_SOCK));
     }
 
-    let endpoint = match unix_path {
-        Some(p) => rsl_gui::session::ListenEndpoint::Unix(p),
-        None => rsl_gui::session::ListenEndpoint::Tcp(tcp_port),
+    let endpoint = if let Some(ref worker_sock) = app_worker {
+        rsl_gui::session::ListenEndpoint::ConnectUnix(worker_sock.clone())
+    } else {
+        match unix_path {
+            Some(p) => rsl_gui::session::ListenEndpoint::Unix(p),
+            None => rsl_gui::session::ListenEndpoint::Tcp(tcp_port),
+        }
     };
     CliArgs {
         endpoint,
@@ -133,6 +151,8 @@ fn parse_args() -> CliArgs {
         deskbar,
         no_clipboard,
         tray_addon,
+        app_worker,
+        app_key,
     }
 }
 
@@ -553,7 +573,13 @@ fn run_platform(cli: CliArgs) {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
-    let backend = RenkuBackend::new();
+    let is_app_worker = cli.app_worker.is_some();
+    let backend = if is_app_worker {
+        let key = cli.app_key.as_deref().unwrap_or("linux-app");
+        RenkuBackend::new_with_signature(rsl_gui::app_mux::worker_app_signature(key), true)
+    } else {
+        RenkuBackend::new()
+    };
     let done = Arc::new(AtomicBool::new(false));
     let watch_backend = Arc::clone(&backend);
     let watch_done = Arc::clone(&done);
@@ -592,18 +618,26 @@ fn run_platform(cli: CliArgs) {
         .ok();
 
     let video_scanouts = Arc::new(rsl_gui::video_codec::VideoScanoutRegistry::new());
+    let shm_area_for_workers = cli.shm_area_file.clone();
     let session = GuiSession::new_with_video_scanouts(
         cli.endpoint,
         ShmAttachment::new(cli.shm_area_file),
         Arc::clone(&backend) as Arc<dyn GuiBackend>,
         Arc::clone(&video_scanouts),
     );
-    if cli.no_clipboard {
+    if cli.no_clipboard || is_app_worker {
         session.set_clipboard_enabled(false);
     }
-    let control = cli.daemon_sock.map(|sock| {
-        VmControlService::start(sock, Arc::clone(&backend) as Arc<dyn VmStatusSink>)
-    });
+    if !is_app_worker {
+        session.enable_app_workers(shm_area_for_workers);
+    }
+    let control = if is_app_worker {
+        None
+    } else {
+        cli.daemon_sock.map(|sock| {
+            VmControlService::start(sock, Arc::clone(&backend) as Arc<dyn VmStatusSink>)
+        })
+    };
     let mut audio_capture_bridge = cli.audio_unix.as_ref().and_then(|sock| {
         let mut in_os = sock.clone().into_os_string();
         in_os.push(".in");
@@ -668,8 +702,8 @@ fn run_platform(cli: CliArgs) {
         session: Arc::clone(&session),
         backend: Arc::clone(&backend),
         control: control.clone(),
-        tray_addon,
-        install_deskbar: cli.deskbar,
+        tray_addon: if is_app_worker { None } else { tray_addon },
+        install_deskbar: cli.deskbar && !is_app_worker,
         cli_action_busy: Arc::new(AtomicBool::new(false)),
     });
     backend.run_event_loop(handler);

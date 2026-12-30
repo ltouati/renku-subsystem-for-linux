@@ -282,11 +282,12 @@ use crate::keymap::{
 };
 use crate::shm::ShmAttachment;
 
-/// Listener endpoint for `rsl-gui` (`--unix` or `--tcp`).
+/// Listener endpoint for `rsl-gui` (`--unix`, `--tcp`, or `--app-worker` client connect).
 #[derive(Clone, Debug)]
 pub enum ListenEndpoint {
     Unix(PathBuf),
     Tcp(u16),
+    ConnectUnix(PathBuf),
 }
 
 enum ClientStream {
@@ -376,6 +377,10 @@ impl GuiListener {
                 let listener = TcpListener::bind(("127.0.0.1", *port))?;
                 Ok(Self::Tcp(listener))
             }
+            ListenEndpoint::ConnectUnix(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ConnectUnix does not bind a listener",
+            )),
         }
     }
 
@@ -726,6 +731,7 @@ struct SessionLifecycle {
     pending_shm: Option<ShmAttachment>,
     server_thread: Option<JoinHandle<()>>,
     actor_thread: Option<JoinHandle<()>>,
+    app_workers_shm: Option<Option<PathBuf>>,
 }
 
 /// Core `rsl-gui` host session coordinating the native `GuiBackend` and the guest Wayland bridge.
@@ -803,6 +809,7 @@ impl GuiSession {
                 pending_shm: Some(shm),
                 server_thread: None,
                 actor_thread,
+                app_workers_shm: None,
             }),
             scanout_sock_override,
             video_scanouts,
@@ -813,17 +820,37 @@ impl GuiSession {
         let _ = self.cmd_tx.send(SessionCmd::SetClipboardEnabled(enabled));
     }
 
-    /// Start the background listener thread (called from `on_ready` or directly in tests).
+    /// Enable per-Linux-app child worker teams so each distinct Linux application
+    /// appears as its own Deskbar entry with its own icon and active tab title.
+    pub fn enable_app_workers(&self, shm_area_file: Option<PathBuf>) {
+        if let Ok(mut lc) = self.lifecycle.lock() {
+            lc.app_workers_shm = Some(shm_area_file);
+        }
+    }
+
+    /// Start the background listener/worker thread (called from `on_ready` or directly in tests).
     pub fn start_server(self: &Arc<Self>) -> io::Result<()> {
-        let listener = GuiListener::bind(&self.endpoint)?;
-        self.bound_tcp_port
-            .store(listener.local_tcp_port(), Ordering::Release);
         let shm = self
             .lifecycle
             .lock()
             .ok()
             .and_then(|mut lc| lc.pending_shm.take())
             .unwrap_or_else(|| ShmAttachment::new(None));
+        if let ListenEndpoint::ConnectUnix(ref path) = self.endpoint {
+            let stream = UnixStream::connect(path)?;
+            let session = Arc::clone(self);
+            let handle = thread::Builder::new()
+                .name("rsl-gui-worker".into())
+                .spawn(move || session.worker_loop(stream, shm))
+                .map_err(io::Error::other)?;
+            if let Ok(mut lc) = self.lifecycle.lock() {
+                lc.server_thread = Some(handle);
+            }
+            return Ok(());
+        }
+        let listener = GuiListener::bind(&self.endpoint)?;
+        self.bound_tcp_port
+            .store(listener.local_tcp_port(), Ordering::Release);
         let session = Arc::clone(self);
         let handle = thread::Builder::new()
             .name("rsl-gui-srv".into())
@@ -842,6 +869,7 @@ impl GuiSession {
             ListenEndpoint::Unix(path) => {
                 let _ = UnixStream::connect(path);
             }
+            ListenEndpoint::ConnectUnix(_) => {}
             ListenEndpoint::Tcp(port) => {
                 let p = self.bound_tcp_port.load(Ordering::Acquire);
                 let target = if p != 0 { p } else { *port };
@@ -926,6 +954,42 @@ impl GuiSession {
         }
     }
 
+    fn worker_loop(self: Arc<Self>, raw_stream: UnixStream, mut shm: ShmAttachment) {
+        let stream = ClientStream::Unix(raw_stream);
+        let rcvbuf: libc::c_int = 262_144;
+        unsafe {
+            libc::setsockopt(
+                stream.raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&rcvbuf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        if let Ok(shutdown_clone) = stream.try_clone()
+            && let Ok(mut slot) = self.active_shutdown.lock()
+        {
+            *slot = Some(shutdown_clone);
+        }
+        self.handle_connection(1, stream, &mut shm);
+        if let Ok(mut slot) = self.active_shutdown.lock() {
+            *slot = None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(SessionCmd::Disconnected {
+                conn_id: 1,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
+        self.backend.destroy_all_windows();
+        self.backend.quit();
+    }
+
     fn handle_connection(&self, conn_id: u64, mut stream: ClientStream, shm: &mut ShmAttachment) {
         match read_gui_guest_msg(&mut stream) {
             Ok(GuiGuestMsg::Hello { version }) if version == GUI_PROTOCOL_VERSION => {}
@@ -986,12 +1050,103 @@ impl GuiSession {
                 }));
         }
 
+        let mut app_mux: Option<crate::app_mux::AppWorkerMux> = self
+            .lifecycle
+            .lock()
+            .ok()
+            .and_then(|lc| lc.app_workers_shm.clone())
+            .map(|shm_file| {
+                let tx = self.cmd_tx.clone();
+                let relay: crate::app_mux::HostMsgRelay = Arc::new(move |host_msg| {
+                    let sync_clip = matches!(
+                        host_msg,
+                        GuiHostMsg::WindowConfigure { active: true, .. }
+                    );
+                    let _ = tx.send(SessionCmd::SendHostMsg(host_msg));
+                    if sync_clip {
+                        let _ = tx.send(SessionCmd::SyncClipboard {
+                            force: false,
+                            only_if_focused: false,
+                            reply: None,
+                        });
+                    }
+                });
+                crate::app_mux::AppWorkerMux::new(
+                    Arc::new(crate::app_mux::ProcessWorkerSpawner::current_exe()),
+                    shm_file,
+                    relay,
+                )
+            });
+
         let mut reader = std::io::BufReader::with_capacity(4096, stream);
         while !self.stop.load(Ordering::SeqCst) {
             let msg = match read_gui_guest_msg(&mut reader) {
                 Ok(m) => m,
                 Err(_) => break,
             };
+            if let Some(ref mut mux) = app_mux {
+                match &msg {
+                    GuiGuestMsg::WindowCreate { window_id, .. } => {
+                        if *window_id == 0 {
+                            continue;
+                        }
+                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                        let allowed = self
+                            .cmd_tx
+                            .send(SessionCmd::RegisterWindow {
+                                window_id: *window_id,
+                                reply: reply_tx,
+                            })
+                            .is_ok()
+                            && reply_rx.recv().unwrap_or(false);
+                        if !allowed {
+                            continue;
+                        }
+                        if mux.dispatch_guest_msg(&msg).unwrap_or(false) {
+                            continue;
+                        }
+                        // Fallback to local backend if worker spawn failed:
+                        if let GuiGuestMsg::WindowCreate {
+                            window_id,
+                            width,
+                            height,
+                            title,
+                            ..
+                        } = msg
+                        {
+                            self.backend.create_window(window_id, width, height, &title);
+                        }
+                        continue;
+                    }
+                    GuiGuestMsg::WindowDestroy { window_id } => {
+                        if mux.has_window(*window_id) {
+                            let _ = self.cmd_tx.send(SessionCmd::DestroyWindow {
+                                window_id: *window_id,
+                            });
+                            let _ = mux.dispatch_guest_msg(&msg);
+                            continue;
+                        }
+                    }
+                    GuiGuestMsg::WindowTitle { window_id, .. }
+                    | GuiGuestMsg::WindowIcon { window_id, .. }
+                    | GuiGuestMsg::WindowFrame { window_id, .. }
+                    | GuiGuestMsg::WindowFrameShm { window_id, .. }
+                    | GuiGuestMsg::WindowFrameDmabuf { window_id, .. }
+                    | GuiGuestMsg::CursorShape { window_id, .. }
+                    | GuiGuestMsg::WindowActivate { window_id } => {
+                        if mux.has_window(*window_id) {
+                            if let GuiGuestMsg::WindowIcon { png_bytes, .. } = &msg
+                                && !has_valid_png_signature(png_bytes)
+                            {
+                                continue;
+                            }
+                            let _ = mux.dispatch_guest_msg(&msg);
+                            continue;
+                        }
+                    }
+                    GuiGuestMsg::Hello { .. } | GuiGuestMsg::ClipboardSet { .. } => {}
+                }
+            }
             match msg {
                 GuiGuestMsg::Hello { .. } => {}
                 GuiGuestMsg::WindowCreate {

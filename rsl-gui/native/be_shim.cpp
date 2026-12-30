@@ -1857,8 +1857,11 @@ private:
 
 class ShimApp : public BApplication {
 public:
-    explicit ShimApp(BeCallbacks cb)
-        : BApplication(kRslGuiSignature), cb_(cb) {}
+    explicit ShimApp(BeCallbacks cb, const char* app_sig = kRslGuiSignature,
+                     bool is_app_worker = false)
+        : BApplication((app_sig != nullptr && app_sig[0] != '\0') ? app_sig : kRslGuiSignature),
+          cb_(cb),
+          is_app_worker_(is_app_worker) {}
 
     ~ShimApp() override {
         RemoveFromDeskbar();
@@ -1869,11 +1872,14 @@ public:
     }
 
     void ReadyToRun() override {
-        // Ensure our own binary's HVIF icon & MIME info are registered for Tracker.
-        image_info self_img{};
-        int32 cookie = 0;
-        if (get_next_image_info(B_CURRENT_TEAM, &cookie, &self_img) == B_OK) {
-            update_mime_info(self_img.name, 0, 1, B_UPDATE_MIME_INFO_FORCE_KEEP_TYPE);
+        // Primary tray host registers HVIF MIME metadata & watches host clipboard;
+        // per-app worker teams skip those to avoid duplicate clipboard watchers.
+        if (!is_app_worker_) {
+            image_info self_img{};
+            int32 cookie = 0;
+            if (get_next_image_info(B_CURRENT_TEAM, &cookie, &self_img) == B_OK) {
+                update_mime_info(self_img.name, 0, 1, B_UPDATE_MIME_INFO_FORCE_KEEP_TYPE);
+            }
         }
 
         uint32_t sw = 1920, sh = 1080;
@@ -1883,7 +1889,8 @@ public:
             sw = static_cast<uint32_t>(std::max(640.0f, f.Width() + 1.0f));
             sh = static_cast<uint32_t>(std::max(480.0f, f.Height() + 1.0f));
         }
-        if (be_clipboard != nullptr && be_clipboard->StartWatching(BMessenger(this)) == B_OK) {
+        if (!is_app_worker_ && be_clipboard != nullptr
+            && be_clipboard->StartWatching(BMessenger(this)) == B_OK) {
             watching_clipboard_ = true;
         }
         if (be_roster != nullptr
@@ -2191,6 +2198,7 @@ public:
 
     void ForgetWindow(uint32_t wid, ShimWindow* expected) {
         bool erased = false;
+        bool now_empty = false;
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             auto it = windows_.find(wid);
@@ -2205,10 +2213,16 @@ public:
                         focused_wid_ = windows_.empty() ? 0 : windows_.begin()->first;
                     }
                     erased = true;
+                    now_empty = windows_.empty();
                 }
             }
         }
-        if (erased) SyncDeskbarTaskbar();
+        if (erased) {
+            SyncDeskbarTaskbar();
+            if (is_app_worker_ && now_empty) {
+                RequestAppQuit();
+            }
+        }
     }
 
     void NoteWindowFocused(uint32_t wid) {
@@ -2487,21 +2501,32 @@ public:
     }
 
 private:
-    static std::string ExtractAppLabel(const std::string& title) {
-        if (title.empty() || title == "Linux App") return "Linux Apps";
-        const std::string sep = " - ";
-        size_t pos = title.rfind(sep);
-        std::string label = (pos != std::string::npos && pos + sep.size() < title.size())
-            ? title.substr(pos + sep.size())
-            : title;
+    static std::string FormatDeskbarTitle(const std::string& title) {
+        if (title.empty()) return "Linux App";
+        std::string label;
+        label.reserve(std::min<size_t>(title.size(), 96));
+        for (unsigned char ch : title) {
+            if (ch < 0x20 || ch == 0x7F) continue;
+            if (label.size() >= 96) break;
+            label.push_back(static_cast<char>(ch));
+        }
+        // Avoid cutting a multi-byte UTF-8 sequence mid-codepoint if truncated.
+        while (!label.empty() && (static_cast<unsigned char>(label.back()) & 0xC0) == 0x80) {
+            label.pop_back();
+        }
+        if (!label.empty() && (static_cast<unsigned char>(label.back()) & 0x80) != 0) {
+            unsigned char lead = static_cast<unsigned char>(label.back());
+            if ((lead & 0xE0) == 0xC0 || (lead & 0xF0) == 0xE0 || (lead & 0xF8) == 0xF0) {
+                label.pop_back();
+            }
+        }
         while (!label.empty() && (label.front() == ' ' || label.front() == '\t')) {
             label.erase(label.begin());
         }
         while (!label.empty() && (label.back() == ' ' || label.back() == '\t')) {
             label.pop_back();
         }
-        if (label.empty()) return "Linux Apps";
-        if (label.size() > 48) label.resize(48);
+        if (label.empty()) return "Linux App";
         return label;
     }
 
@@ -2512,16 +2537,14 @@ private:
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             if (!windows_.empty()) {
-                // Prefer the currently focused Linux window's app name and icon so
-                // switching between concurrent Linux apps (e.g. Chrome + VS Code)
-                // updates the Deskbar taskbar label & RGBA icon live instead of
-                // losing the icon under a generic "Linux Apps" placeholder.
+                // Prefer the currently focused Linux window's full active tab/window
+                // title and icon so browser tab switches update the Deskbar pill live.
                 uint32_t primary_wid = (focused_wid_ != 0 && windows_.find(focused_wid_) != windows_.end())
                                            ? focused_wid_
                                            : windows_.begin()->first;
                 auto tit = window_titles_.find(primary_wid);
-                desired = ExtractAppLabel(tit != window_titles_.end() ? tit->second : "");
-                if (desired.empty()) desired = "Linux Apps";
+                desired = FormatDeskbarTitle(tit != window_titles_.end() ? tit->second : "");
+                if (desired.empty()) desired = "Linux App";
 
                 auto iit = window_icons_.find(primary_wid);
                 if (iit != window_icons_.end()) {
@@ -2655,6 +2678,7 @@ private:
     bool has_tray_messenger_ = false;
     OwnedVmStatus last_status_;
     bool watching_roster_ = false;
+    bool is_app_worker_ = false;
     bool watching_clipboard_ = false;
     bool deskbar_installed_ = false;
 };
@@ -3512,7 +3536,11 @@ private:
 extern "C" {
 
 BeAppHandle* be_app_create(BeCallbacks cb) {
-    return reinterpret_cast<BeAppHandle*>(new ShimApp(cb));
+    return reinterpret_cast<BeAppHandle*>(new ShimApp(cb, kRslGuiSignature, false));
+}
+
+BeAppHandle* be_app_create_with_sig(BeCallbacks cb, const char* app_sig, uint8_t is_app_worker) {
+    return reinterpret_cast<BeAppHandle*>(new ShimApp(cb, app_sig, is_app_worker != 0));
 }
 
 void be_app_run(BeAppHandle* app) {

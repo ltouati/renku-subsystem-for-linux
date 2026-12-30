@@ -67,6 +67,10 @@ fn test_be_shim_uses_kmsg_set_team_icon_stti_protocol() {
         "be_shim.cpp must track Deskbar team_id, ignore B_MESSAGE_NOT_UNDERSTOOD during startup, and re-sync 'stti' when Deskbar restarts"
     );
     assert!(
+        shim.contains("FormatDeskbarTitle") && shim.contains("be_app_create_with_sig"),
+        "be_shim.cpp must preserve full active tab/window titles and support per-app worker signatures"
+    );
+    assert!(
         !shim.contains("be:icon_rgba"),
         "be_shim.cpp must not use legacy B_SOME_APP_LAUNCHED be:icon_rgba spoofing"
     );
