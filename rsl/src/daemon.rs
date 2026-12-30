@@ -390,6 +390,28 @@ impl DaemonActor {
                 ),
             );
         }
+        #[cfg(target_os = "haiku")]
+        {
+            // Refresh Deskbar Applications/Linux shortcuts (real app PNG icons + prune
+            // any shortcuts whose binaries no longer exist inside this Linux VM).
+            let sock = self.cfg.socket_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("rsl-shortcut-sync".into())
+                .spawn(move || {
+                    let rsl_bin = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("rsl")))
+                        .filter(|p| p.is_file())
+                        .unwrap_or_else(|| PathBuf::from("/boot/system/bin/rsl"));
+                    let _ = std::process::Command::new(rsl_bin)
+                        .arg("--socket")
+                        .arg(&sock)
+                        .args(["--sync-shortcuts", "--prune"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                });
+        }
         Ok(agent_tx)
     }
 

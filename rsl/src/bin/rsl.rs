@@ -18,7 +18,10 @@ use rsl::provision::{
 };
 use rsl::shortcuts::{
     DEFAULT_DAEMON_AUTOSTART_SCRIPT, DEFAULT_DESKBAR_APPS_DIR, DEFAULT_SHORTCUT_SUBMENU,
-    ShortcutSpec, create_shortcut, list_shortcuts, remove_shortcut, sync_desktop_entries,
+    GUEST_SCAN_DESKTOP_AND_ICONS_SCRIPT, GuestDesktopFile, ShortcutSpec,
+    build_guest_check_executables_script, create_shortcut, extract_shortcut_executable,
+    list_shortcuts, parse_guest_check_executables_output, parse_guest_desktop_stream,
+    prune_missing_shortcuts, remove_shortcut, sync_desktop_entries_with_icons,
 };
 use rsl::snapshots::{create_snapshot, delete_snapshot, list_snapshots, restore_snapshot};
 use rsl::{
@@ -352,30 +355,13 @@ fn resolve_guest_cwd(explicit: Option<String>) -> String {
     String::new()
 }
 
-fn fetch_guest_desktop_files(sock: &Path) -> anyhow::Result<Vec<(String, String)>> {
-    const MAX_DESKTOP_FILES: usize = 256;
-    const MAX_DESKTOP_FILE_BYTES: usize = 64 * 1024;
-    // Length-prefixed framing (`<path_len> <body_len>\n<path><body_bytes>`) so embedded NULs
-    // or newlines in guest `.desktop` files cannot spoof entry boundaries.
-    let script = r#"
-count=0
-for d in /usr/share/applications /usr/local/share/applications; do
-    [ -d "$d" ] || continue
-    for f in "$d"/*.desktop; do
-        [ -f "$f" ] || continue
-        count=$((count + 1))
-        [ "$count" -le 256 ] || break 2
-        plen=$(printf '%s' "$f" | wc -c)
-        blen=$(wc -c < "$f" 2>/dev/null) || continue
-        [ "$blen" -le 65536 ] || continue
-        printf '%s %s\n' "$plen" "$blen"
-        printf '%s' "$f"
-        cat "$f"
-    done
-done
-"#;
+fn fetch_guest_desktop_files(sock: &Path) -> anyhow::Result<Vec<GuestDesktopFile>> {
     let req = ExecRequest {
-        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            GUEST_SCAN_DESKTOP_AND_ICONS_SCRIPT.into(),
+        ],
         env: vec![],
         cwd: "/".into(),
         pty: None,
@@ -387,52 +373,48 @@ done
             String::from_utf8_lossy(&stderr)
         );
     }
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    while pos < stdout.len() && out.len() < MAX_DESKTOP_FILES {
-        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
-            break;
-        };
-        let hdr = std::str::from_utf8(&stdout[pos..pos + nl_rel])
-            .map_err(|_| anyhow::anyhow!("invalid UTF-8 in desktop file framing header"))?;
-        pos += nl_rel + 1;
-        let mut parts = hdr.split_whitespace();
-        let Some(plen_s) = parts.next() else {
-            break;
-        };
-        let Some(blen_s) = parts.next() else {
-            break;
-        };
-        let plen: usize = plen_s
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid desktop path length"))?;
-        let blen: usize = blen_s
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid desktop body length"))?;
-        if plen == 0 || plen > 4096 || blen > MAX_DESKTOP_FILE_BYTES {
-            anyhow::bail!("guest desktop file header lengths out of bounds");
-        }
-        let Some(body_start) = pos.checked_add(plen) else {
-            break;
-        };
-        let Some(body_end) = body_start.checked_add(blen) else {
-            break;
-        };
-        if body_end > stdout.len() {
-            anyhow::bail!("truncated guest desktop file stream");
-        }
-        let path_bytes = &stdout[pos..body_start];
-        let body_bytes = &stdout[body_start..body_end];
-        pos = body_end;
-        if path_bytes.contains(&0) {
+    parse_guest_desktop_stream(&stdout).map_err(Into::into)
+}
+
+/// Verify that every RSL-managed shortcut in `deskbar_dir[/submenu]` still points to an
+/// executable that exists inside the active Linux VM, pruning any stale shortcuts whose
+/// binary is missing.
+fn verify_and_prune_missing_shortcuts(
+    sock: &Path,
+    deskbar_dir: &Path,
+    submenu: &str,
+) -> anyhow::Result<usize> {
+    let existing = list_shortcuts(deskbar_dir)?;
+    let mut progs: Vec<String> = Vec::new();
+    for sc in &existing {
+        if sc.submenu != submenu {
             continue;
         }
-        out.push((
-            String::from_utf8_lossy(path_bytes).into_owned(),
-            String::from_utf8_lossy(body_bytes).into_owned(),
-        ));
+        if let Some(prog) = extract_shortcut_executable(&sc.command_display)
+            && !progs.contains(&prog)
+        {
+            progs.push(prog);
+        }
     }
-    Ok(out)
+    if progs.is_empty() {
+        return Ok(0);
+    }
+    let script = build_guest_check_executables_script(&progs);
+    let req = ExecRequest {
+        argv: vec!["/bin/sh".into(), "-c".into(), script],
+        env: vec![],
+        cwd: "/".into(),
+        pty: None,
+    };
+    let (code, stdout, stderr) = client_exec_buffered(sock, req, &[])?;
+    if code != 0 {
+        anyhow::bail!(
+            "Failed to verify guest executables (exit {code}): {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    let present = parse_guest_check_executables_output(&progs, &stdout);
+    prune_missing_shortcuts(deskbar_dir, submenu, &present).map_err(Into::into)
 }
 
 fn cmd_list_distros(sock: &Path) -> ExitCode {
@@ -987,6 +969,7 @@ fn main() -> ExitCode {
             command: args.command,
             terminal: args.terminal,
             source_desktop: None,
+            icon_png: None,
         };
         return match create_shortcut(&args.deskbar_dir, &spec) {
             Ok(path) => {
@@ -1003,7 +986,7 @@ fn main() -> ExitCode {
     if args.sync_shortcuts {
         ensure_rsld_running(&sock);
         return match fetch_guest_desktop_files(&sock).and_then(|files| {
-            sync_desktop_entries(
+            let (created, mut pruned) = sync_desktop_entries_with_icons(
                 &args.deskbar_dir,
                 &args.menu,
                 &resolve_self_bin(),
@@ -1011,8 +994,9 @@ fn main() -> ExitCode {
                 Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
                 &files,
                 args.prune,
-            )
-            .map_err(Into::into)
+            )?;
+            pruned += verify_and_prune_missing_shortcuts(&sock, &args.deskbar_dir, &args.menu)?;
+            Ok((created, pruned))
         }) {
             Ok((created, pruned)) => {
                 println!(
@@ -1577,18 +1561,21 @@ fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> Ex
                     "[3/3] Syncing Deskbar shortcuts (Applications -> {menu})..."
                 ));
                 if let Ok(files) = fetch_guest_desktop_files(sock)
-                    && let Ok((created, _)) = sync_desktop_entries(
+                    && let Ok((created, mut pruned)) = sync_desktop_entries_with_icons(
                         deskbar_dir,
                         menu,
                         &resolve_self_bin(),
                         sock,
                         Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
                         &files,
-                        false,
+                        true,
                     )
                 {
+                    if let Ok(extra) = verify_and_prune_missing_shortcuts(sock, deskbar_dir, menu) {
+                        pruned += extra;
+                    }
                     append_provision_log(&format!(
-                        "Deskbar sync: {created} shortcut(s) ready in Applications -> {menu}"
+                        "Deskbar sync: {created} shortcut(s) ready in Applications -> {menu} (pruned {pruned})"
                     ));
                 }
             }

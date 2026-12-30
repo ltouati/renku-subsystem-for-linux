@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SYNCED_SHORTCUTS: usize = 256;
+const MAX_DESKTOP_FILE_BYTES: usize = 64 * 1024;
+const MAX_ICON_PNG_BYTES: usize = 64 * 1024;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default RenkuOS user Deskbar Applications menu directory.
@@ -36,6 +39,273 @@ pub struct ShortcutSpec {
     pub command: Vec<String>,
     pub terminal: bool,
     pub source_desktop: Option<String>,
+    /// Optional PNG icon bytes resolved from the Linux guest (written to `RSL:ICON_PNG` on RenkuOS).
+    pub icon_png: Option<Vec<u8>>,
+}
+
+/// Guest `.desktop` file payload + optional resolved PNG icon streamed from the Linux VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestDesktopFile {
+    pub path: String,
+    pub body: String,
+    pub icon_png: Option<Vec<u8>>,
+}
+
+/// Returns true if `bytes` is a valid bounded PNG payload suitable for `RSL:ICON_PNG`.
+#[must_use]
+pub fn is_valid_icon_png(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_MAGIC.len()
+        && bytes.len() <= MAX_ICON_PNG_BYTES
+        && bytes.starts_with(&PNG_MAGIC)
+}
+
+/// POSIX shell script executed inside the Linux VM to enumerate installed `.desktop` entries
+/// whose executable actually exists in the VM, along with their resolved PNG app icon (<= 64 KiB).
+///
+/// Output framing: `<path_len> <body_len> <icon_len>\n<path_bytes><body_bytes><icon_bytes>`
+pub const GUEST_SCAN_DESKTOP_AND_ICONS_SCRIPT: &str = r#"
+count=0
+for d in /usr/share/applications /usr/local/share/applications; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.desktop; do
+        [ -f "$f" ] || continue
+        count=$((count + 1))
+        [ "$count" -le 256 ] || break 2
+        bin=$(awk '
+            /^\[Desktop Entry\]$/ { in_e=1; next }
+            /^\[/ { in_e=0 }
+            in_e && /^TryExec=/ && try_e=="" { sub(/^TryExec=/, ""); gsub(/^[ \t]+|[ \t\r]+$/, ""); try_e=$0 }
+            in_e && /^Exec=/ && exec_e=="" { sub(/^Exec=/, ""); gsub(/^[ \t]+|[ \t\r]+$/, ""); exec_e=$0 }
+            END {
+                if (try_e != "") { print try_e; exit }
+                n = split(exec_e, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    t = a[i]
+                    gsub(/^["\047]|["\047]$/, "", t)
+                    if (t == "" || t == "env" || t ~ /^[A-Za-z_][A-Za-z0-9_]*=/) continue
+                    print t; exit
+                }
+            }
+        ' "$f" 2>/dev/null)
+        if [ -n "$bin" ]; then
+            if [ "${bin#/}" != "$bin" ]; then
+                [ -x "$bin" ] || continue
+            else
+                command -v "$bin" >/dev/null 2>&1 || continue
+            fi
+        fi
+        plen=$(printf '%s' "$f" | wc -c)
+        blen=$(wc -c < "$f" 2>/dev/null) || continue
+        [ "$blen" -le 65536 ] || continue
+
+        icon=$(awk '
+            /^\[Desktop Entry\]$/ { in_e=1; next }
+            /^\[/ { in_e=0 }
+            in_e && /^Icon=/ { sub(/^Icon=/, ""); gsub(/^[ \t]+|[ \t\r]+$/, ""); print; exit }
+        ' "$f" 2>/dev/null)
+        icon_file=""
+        ilen=0
+        if [ -n "$icon" ]; then
+            case "$icon" in
+                *..*|*..*) ;;
+                /usr/share/*.png|/usr/local/share/*.png|/opt/*.png)
+                    if [ -f "$icon" ]; then
+                        sz=$(wc -c < "$icon" 2>/dev/null || echo 999999)
+                        if [ "$sz" -ge 8 ] && [ "$sz" -le 65536 ]; then
+                            icon_file="$icon"
+                            ilen="$sz"
+                        fi
+                    fi
+                    ;;
+                */*) ;;
+                *)
+                    base="${icon%.png}"
+                    for d_root in /usr/share/icons/hicolor /usr/local/share/icons/hicolor; do
+                        for dim in 64x64 48x48 128x128 32x32 256x256; do
+                            cand="$d_root/$dim/apps/$base.png"
+                            if [ -f "$cand" ]; then
+                                sz=$(wc -c < "$cand" 2>/dev/null || echo 999999)
+                                if [ "$sz" -ge 8 ] && [ "$sz" -le 65536 ]; then
+                                    icon_file="$cand"
+                                    ilen="$sz"
+                                    break 2
+                                fi
+                            fi
+                        done
+                    done
+                    if [ -z "$icon_file" ] && [ -f "/usr/share/pixmaps/$base.png" ]; then
+                        sz=$(wc -c < "/usr/share/pixmaps/$base.png" 2>/dev/null || echo 999999)
+                        if [ "$sz" -ge 8 ] && [ "$sz" -le 65536 ]; then
+                            icon_file="/usr/share/pixmaps/$base.png"
+                            ilen="$sz"
+                        fi
+                    fi
+                    ;;
+            esac
+        fi
+
+        printf '%s %s %s\n' "$plen" "$blen" "$ilen"
+        printf '%s' "$f"
+        cat "$f"
+        if [ -n "$icon_file" ] && [ "$ilen" -gt 0 ]; then
+            cat "$icon_file"
+        fi
+    done
+done
+"#;
+
+/// Parse the length-prefixed `<plen> <blen> [<ilen>]\n<path><body>[<icon>]` output from
+/// [`GUEST_SCAN_DESKTOP_AND_ICONS_SCRIPT`].
+pub fn parse_guest_desktop_stream(stdout: &[u8]) -> io::Result<Vec<GuestDesktopFile>> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < stdout.len() && out.len() < MAX_SYNCED_SHORTCUTS {
+        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let hdr = std::str::from_utf8(&stdout[pos..pos + nl_rel]).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid UTF-8 in desktop file framing header",
+            )
+        })?;
+        pos += nl_rel + 1;
+        let mut parts = hdr.split_whitespace();
+        let Some(plen_s) = parts.next() else {
+            break;
+        };
+        let Some(blen_s) = parts.next() else {
+            break;
+        };
+        let ilen_s = parts.next().unwrap_or("0");
+        let plen: usize = plen_s.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid desktop path length")
+        })?;
+        let blen: usize = blen_s.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid desktop body length")
+        })?;
+        let ilen: usize = ilen_s.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid desktop icon length")
+        })?;
+        if plen == 0 || plen > 4096 || blen > MAX_DESKTOP_FILE_BYTES || ilen > MAX_ICON_PNG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "guest desktop file header lengths out of bounds",
+            ));
+        }
+        let body_start = pos.checked_add(plen).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "desktop path length overflow")
+        })?;
+        let body_end = body_start.checked_add(blen).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "desktop body length overflow")
+        })?;
+        let icon_end = body_end.checked_add(ilen).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "desktop icon length overflow")
+        })?;
+        if icon_end > stdout.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated guest desktop file stream",
+            ));
+        }
+        let path_bytes = &stdout[pos..body_start];
+        let body_bytes = &stdout[body_start..body_end];
+        let icon_bytes = &stdout[body_end..icon_end];
+        pos = icon_end;
+        if path_bytes.contains(&0) {
+            continue;
+        }
+        let icon_png = if ilen > 0 && is_valid_icon_png(icon_bytes) {
+            Some(icon_bytes.to_vec())
+        } else {
+            None
+        };
+        out.push(GuestDesktopFile {
+            path: String::from_utf8_lossy(path_bytes).into_owned(),
+            body: String::from_utf8_lossy(body_bytes).into_owned(),
+            icon_png,
+        });
+    }
+    Ok(out)
+}
+
+/// Extract the primary executable path/name from an `# RSL-CMD: ...` display line,
+/// skipping leading `env` and `KEY=VALUE` environment assignments.
+#[must_use]
+pub fn extract_shortcut_executable(cmd_display: &str) -> Option<String> {
+    let tokens = parse_desktop_exec(cmd_display);
+    for tok in tokens {
+        if tok == "env" {
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=')
+            && !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        if !tok.is_empty() && !tok.contains('\0') && !tok.contains('\n') {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+/// Build a safe POSIX shell script that checks whether each executable in `progs`
+/// exists inside the Linux VM (`1\n` if present, `0\n` if missing, one line per entry).
+#[must_use]
+pub fn build_guest_check_executables_script(progs: &[String]) -> String {
+    let mut script = String::new();
+    for prog in progs {
+        let q = shell_quote(prog);
+        script.push_str(&format!(
+            "p={q}; if [ \"${{p#/}}\" != \"$p\" ]; then [ -x \"$p\" ] && printf '1\\n' || printf '0\\n'; else command -v \"$p\" >/dev/null 2>&1 && printf '1\\n' || printf '0\\n'; fi\n"
+        ));
+    }
+    script
+}
+
+/// Parse the `1\n` / `0\n` output of [`build_guest_check_executables_script`] into the
+/// set of executables confirmed present in the Linux VM.
+#[must_use]
+pub fn parse_guest_check_executables_output(
+    progs: &[String],
+    stdout: &[u8],
+) -> HashSet<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut present = HashSet::new();
+    for (prog, line) in progs.iter().zip(text.lines()) {
+        if line.trim() == "1" {
+            present.insert(prog.clone());
+        }
+    }
+    present
+}
+
+/// Remove any RSL-managed Deskbar shortcut in `submenu` whose executable does not exist
+/// in `existing_execs`. Non-RSL user files are never touched.
+pub fn prune_missing_shortcuts(
+    menu_root: &Path,
+    submenu: &str,
+    existing_execs: &HashSet<String>,
+) -> io::Result<usize> {
+    let clean_submenu = validate_menu_segment(submenu, true)?;
+    let mut pruned = 0usize;
+    for existing in list_shortcuts(menu_root)? {
+        if existing.submenu != clean_submenu {
+            continue;
+        }
+        let Some(prog) = extract_shortcut_executable(&existing.command_display) else {
+            continue;
+        };
+        if !existing_execs.contains(&prog)
+            && remove_shortcut(menu_root, &existing.name, &clean_submenu)?
+        {
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
 }
 
 /// Metadata parsed back from an existing RSL-managed Deskbar shortcut.
@@ -446,11 +716,49 @@ fn apply_renku_shortcut_attrs(path: &Path, spec: &ShortcutSpec) {
         .args(["-t", "string", "--", "RSL:CMD", &cmd_str])
         .arg(path)
         .status();
-    // Copy a native RenkuOS vector icon onto the shortcut so Deskbar shows a crisp icon.
+
+    // Attach the real Linux app PNG icon (`RSL:ICON_PNG`) when available so RenkuDeskbar
+    // displays the actual app icon in both the pinned dock and the Applications -> Linux menu.
+    if let Some(png) = spec.icon_png.as_deref().filter(|b| is_valid_icon_png(b)) {
+        if let Some(parent) = path.parent() {
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_png = parent.join(format!(".rsl-icon-{}-{seq}.png", std::process::id()));
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp_png)
+            {
+                if f.write_all(png).and_then(|()| f.flush()).is_ok() {
+                    drop(f);
+                    let _ = Command::new("/boot/system/bin/addattr")
+                        .arg("-f")
+                        .arg(&tmp_png)
+                        .args(["-t", "raw", "--", "RSL:ICON_PNG"])
+                        .arg(path)
+                        .status();
+                } else {
+                    drop(f);
+                }
+                let _ = fs::remove_file(&tmp_png);
+            }
+        }
+    } else {
+        let _ = Command::new("/boot/system/bin/rmattr")
+            .args(["--", "RSL:ICON_PNG"])
+            .arg(path)
+            .status();
+    }
+
+    // Fallback native RenkuOS HVIF icon for Tracker and apps without a Linux PNG icon:
+    // use Terminal for terminal shortcuts and the native RSL bridge icon for GUI apps.
     let icon_src = if spec.terminal {
         "/boot/system/apps/Terminal"
+    } else if Path::new("/boot/system/bin/rsl-gui").exists() {
+        "/boot/system/bin/rsl-gui"
     } else {
-        "/boot/system/apps/WebPositive"
+        "/boot/system/apps/Terminal"
     };
     let _ = Command::new("/boot/system/bin/copyattr")
         .args(["-n", "BEOS:ICON", "--", icon_src])
@@ -563,24 +871,27 @@ pub fn remove_shortcut(menu_root: &Path, name: &str, submenu: &str) -> io::Resul
     Ok(true)
 }
 
-/// Synchronize a batch of `(source_path, desktop_file_contents)` pairs into Deskbar shortcuts.
+/// Synchronize a batch of [`GuestDesktopFile`] entries (with optional PNG icons) into
+/// Deskbar shortcuts. Duplicate app names (e.g. `google-chrome.desktop` and
+/// `com.google.Chrome.desktop`) are deduplicated, preferring entries with a valid icon.
 /// When `prune` is true, previously synced shortcuts whose `source_desktop` is no longer present
 /// in `submenu` are removed cleanly (manual shortcuts without `source_desktop` are untouched).
-pub fn sync_desktop_entries(
+pub fn sync_desktop_entries_with_icons(
     menu_root: &Path,
     submenu: &str,
     rsl_bin: &Path,
     socket_path: &Path,
     daemon_script: &Path,
-    desktop_files: &[(String, String)],
+    desktop_files: &[GuestDesktopFile],
     prune: bool,
 ) -> io::Result<(usize, usize)> {
     let clean_submenu = validate_menu_segment(submenu, true)?;
-    let mut active_names = HashSet::new();
-    let mut created = 0usize;
+    let mut chosen: Vec<(String, ShortcutSpec)> = Vec::new();
+    let mut name_to_idx: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
-    for (src_path, body) in desktop_files.iter().take(MAX_SYNCED_SHORTCUTS) {
-        let Some(entry) = parse_desktop_entry(body) else {
+    for df in desktop_files.iter().take(MAX_SYNCED_SHORTCUTS) {
+        let Some(entry) = parse_desktop_entry(&df.body) else {
             continue;
         };
         let safe_name: String = entry
@@ -597,6 +908,7 @@ pub fn sync_desktop_entries(
         let Ok(clean_name) = validate_menu_segment(&safe_name, false) else {
             continue;
         };
+        let icon_png = df.icon_png.clone().filter(|b| is_valid_icon_png(b));
         let spec = ShortcutSpec {
             name: clean_name.clone(),
             submenu: clean_submenu.clone(),
@@ -605,8 +917,22 @@ pub fn sync_desktop_entries(
             daemon_script: daemon_script.to_path_buf(),
             command: entry.exec,
             terminal: entry.terminal,
-            source_desktop: Some(src_path.clone()),
+            source_desktop: Some(df.path.clone()),
+            icon_png,
         };
+        if let Some(&idx) = name_to_idx.get(&clean_name) {
+            if chosen[idx].1.icon_png.is_none() && spec.icon_png.is_some() {
+                chosen[idx].1 = spec;
+            }
+        } else {
+            name_to_idx.insert(clean_name.clone(), chosen.len());
+            chosen.push((clean_name, spec));
+        }
+    }
+
+    let mut active_names = HashSet::new();
+    let mut created = 0usize;
+    for (clean_name, spec) in chosen {
         match create_shortcut(menu_root, &spec) {
             Ok(_) => {
                 active_names.insert(clean_name);
@@ -632,6 +958,37 @@ pub fn sync_desktop_entries(
         }
     }
     Ok((created, pruned))
+}
+
+/// Synchronize a batch of `(source_path, desktop_file_contents)` pairs into Deskbar shortcuts.
+/// When `prune` is true, previously synced shortcuts whose `source_desktop` is no longer present
+/// in `submenu` are removed cleanly (manual shortcuts without `source_desktop` are untouched).
+pub fn sync_desktop_entries(
+    menu_root: &Path,
+    submenu: &str,
+    rsl_bin: &Path,
+    socket_path: &Path,
+    daemon_script: &Path,
+    desktop_files: &[(String, String)],
+    prune: bool,
+) -> io::Result<(usize, usize)> {
+    let wrapped: Vec<GuestDesktopFile> = desktop_files
+        .iter()
+        .map(|(path, body)| GuestDesktopFile {
+            path: path.clone(),
+            body: body.clone(),
+            icon_png: None,
+        })
+        .collect();
+    sync_desktop_entries_with_icons(
+        menu_root,
+        submenu,
+        rsl_bin,
+        socket_path,
+        daemon_script,
+        &wrapped,
+        prune,
+    )
 }
 
 /// Persist the current `rsld` invocation into an executable `start-rsld.sh` script (`0700`)
@@ -753,6 +1110,7 @@ Exec=/usr/bin/foot --new
             ],
             terminal: false,
             source_desktop: None,
+            icon_png: None,
         };
         let path = create_shortcut(&root, &spec).expect("create shortcut");
         assert!(path.exists());
@@ -805,6 +1163,7 @@ Exec=/usr/bin/foot --new
             command: vec!["htop".into()],
             terminal: true,
             source_desktop: None,
+            icon_png: None,
         };
         let p = create_shortcut(&root, &manual).unwrap();
         let body = fs::read_to_string(&p).unwrap();
@@ -924,6 +1283,7 @@ Exec=/usr/bin/foot --new
             command: vec!["/usr/bin/google-chrome-stable".into()],
             terminal: false,
             source_desktop: Some("/usr/share/applications/google-chrome.desktop".into()),
+            icon_png: None,
         };
         let sc = create_shortcut(&root, &spec).unwrap();
 
@@ -961,6 +1321,121 @@ Exec=/usr/bin/foot --new
         let listed = list_shortcuts(&root).unwrap();
         assert!(listed.iter().any(|s| s.name == "LegacyApp" && s.source_desktop.is_some()));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_guest_desktop_stream_with_icons_and_dedup() {
+        let mut fake_png = PNG_MAGIC.to_vec();
+        fake_png.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+        let path1 = "/usr/share/applications/google-chrome.desktop";
+        let body1 = "[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=/usr/bin/google-chrome-stable %U\nIcon=google-chrome\n";
+        let path2 = "/usr/share/applications/bad-icon.desktop";
+        let body2 = "[Desktop Entry]\nType=Application\nName=Other App\nExec=/usr/bin/other\n";
+        let bad_icon = b"NOTPNG1234";
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(
+            format!("{} {} {}\n", path1.len(), body1.len(), fake_png.len()).as_bytes(),
+        );
+        stream.extend_from_slice(path1.as_bytes());
+        stream.extend_from_slice(body1.as_bytes());
+        stream.extend_from_slice(&fake_png);
+
+        stream.extend_from_slice(
+            format!("{} {} {}\n", path2.len(), body2.len(), bad_icon.len()).as_bytes(),
+        );
+        stream.extend_from_slice(path2.as_bytes());
+        stream.extend_from_slice(body2.as_bytes());
+        stream.extend_from_slice(bad_icon);
+
+        let parsed = parse_guest_desktop_stream(&stream).expect("parse stream");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, path1);
+        assert_eq!(parsed[0].icon_png.as_deref(), Some(fake_png.as_slice()));
+        // Invalid PNG magic is cleanly dropped instead of failing the stream.
+        assert_eq!(parsed[1].icon_png, None);
+
+        // Deduplication prefers the entry carrying an icon when two .desktop files share a Name=.
+        let root = temp_dir("dedup-icons");
+        let dup_no_icon = GuestDesktopFile {
+            path: "/usr/share/applications/com.google.Chrome.desktop".into(),
+            body: body1.into(),
+            icon_png: None,
+        };
+        let (created, _) = sync_desktop_entries_with_icons(
+            &root,
+            "Linux",
+            Path::new("/boot/system/bin/rsl"),
+            Path::new("/tmp/rsld.sock"),
+            Path::new("/tmp/start-rsld.sh"),
+            &[dup_no_icon, parsed[0].clone()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(created, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_extract_executable_and_prune_missing_vm_shortcuts() {
+        assert_eq!(
+            extract_shortcut_executable("/usr/bin/google-chrome-stable --flag").as_deref(),
+            Some("/usr/bin/google-chrome-stable")
+        );
+        assert_eq!(
+            extract_shortcut_executable("env FOO=1 BAR=2 firefox --new-window").as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(
+            extract_shortcut_executable("/bin/bash -l").as_deref(),
+            Some("/bin/bash")
+        );
+
+        let progs = vec![
+            "/usr/bin/google-chrome-stable".to_string(),
+            "firefox".to_string(),
+            "/bin/bash".to_string(),
+            "/usr/local/bin/wl_demo".to_string(),
+        ];
+        let script = build_guest_check_executables_script(&progs);
+        assert!(script.contains("'/usr/bin/google-chrome-stable'"));
+        let present = parse_guest_check_executables_output(&progs, b"1\n0\n1\n0\n");
+        assert!(present.contains("/usr/bin/google-chrome-stable"));
+        assert!(present.contains("/bin/bash"));
+        assert!(!present.contains("firefox"));
+        assert!(!present.contains("/usr/local/bin/wl_demo"));
+
+        let root = temp_dir("prune-missing");
+        let make = |name: &str, cmd: Vec<&str>, src: Option<&str>| ShortcutSpec {
+            name: name.into(),
+            submenu: "Linux".into(),
+            rsl_bin: PathBuf::from("/boot/system/bin/rsl"),
+            socket_path: PathBuf::from("/tmp/rsld.sock"),
+            daemon_script: PathBuf::from("/tmp/start-rsld.sh"),
+            command: cmd.into_iter().map(String::from).collect(),
+            terminal: false,
+            source_desktop: src.map(String::from),
+            icon_png: None,
+        };
+        create_shortcut(&root, &make("Google Chrome", vec!["/usr/bin/google-chrome-stable"], Some("/usr/share/applications/google-chrome.desktop"))).unwrap();
+        create_shortcut(&root, &make("Firefox", vec!["firefox"], Some("/usr/share/applications/firefox.desktop"))).unwrap();
+        create_shortcut(&root, &make("Linux Shell", vec!["/bin/bash", "-l"], None)).unwrap();
+        create_shortcut(&root, &make("Wayland Demo", vec!["/usr/local/bin/wl_demo"], None)).unwrap();
+
+        // Non-RSL file in Applications/Linux must never be removed.
+        let user_file = root.join("Linux/MyCustomScript");
+        fs::write(&user_file, "#!/bin/sh\necho keep me\n").unwrap();
+
+        let pruned = prune_missing_shortcuts(&root, "Linux", &present).unwrap();
+        assert_eq!(pruned, 2);
+        let remaining: Vec<String> = list_shortcuts(&root)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(remaining, vec!["Google Chrome", "Linux Shell"]);
+        assert!(user_file.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

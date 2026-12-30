@@ -26,6 +26,7 @@
 #include <MenuField.h>
 #include <MenuItem.h>
 #include <Message.h>
+#include <MessageRunner.h>
 #include <Messenger.h>
 #include <Mime.h>
 #include <Notification.h>
@@ -1862,6 +1863,7 @@ public:
     ~ShimApp() override {
         RemoveFromDeskbar();
         CloseConfigPopup();
+        StopRosterWatch();
         StopClipboardWatch();
         DestroyAllWindows();
     }
@@ -1883,6 +1885,10 @@ public:
         }
         if (be_clipboard != nullptr && be_clipboard->StartWatching(BMessenger(this)) == B_OK) {
             watching_clipboard_ = true;
+        }
+        if (be_roster != nullptr
+            && be_roster->StartWatching(BMessenger(this), B_REQUEST_LAUNCHED) == B_OK) {
+            watching_roster_ = true;
         }
         cb_.on_ready(cb_.user_data, sw, sh);
     }
@@ -1915,6 +1921,7 @@ public:
         UpdateDeskbarTeamEntry("", nullptr);
         RemoveFromDeskbar();
         CloseConfigPopup();
+        StopRosterWatch();
         StopClipboardWatch();
         DestroyAllWindows();
         return true;
@@ -1928,6 +1935,19 @@ public:
             case B_CLIPBOARD_CHANGED:
                 cb_.on_clipboard_changed(cb_.user_data);
                 return;
+            case B_SOME_APP_LAUNCHED: {
+                const char* sig = nullptr;
+                if (msg->FindString("be:signature", &sig) == B_OK && sig != nullptr
+                    && strcasecmp(sig, "application/x-vnd.Be-TSKB") == 0) {
+                    SyncDeskbarTaskbar();
+                    BMessage resync(kMsgResyncDeskbar);
+                    BMessageRunner::StartSending(BMessenger(this), &resync, 1500000, 1);
+                }
+                return;
+            }
+            case kMsgResyncDeskbar:
+                SyncDeskbarTaskbar();
+                return;
             case kMsgTrayRegister: {
                 BMessenger tray;
                 if (msg->FindMessenger("tray", &tray) == B_OK && tray.IsValid()) {
@@ -1940,6 +1960,8 @@ public:
                     }
                     PushStatusToTray(tray, snap);
                 }
+                // Re-sync custom taskbar icon/title in case Deskbar just restarted.
+                SyncDeskbarTaskbar();
                 return;
             }
             case kMsgToggleConfigPopup: {
@@ -2520,42 +2542,73 @@ private:
         UpdateDeskbarTeamEntry(desired, has_icon ? &desired_icon : nullptr);
     }
 
+    static constexpr uint32 kMsgSetTeamIcon = 'stti';
+    static constexpr uint32 kMsgResyncDeskbar = 'rsdb';
+
     void UpdateDeskbarTeamEntry(const std::string& desired_label,
                                 const WindowIconData* desired_icon) {
         std::lock_guard<std::mutex> lock(taskbar_mu_);
         const uint64_t desired_hash = (desired_icon != nullptr) ? desired_icon->hash : 0;
-        if (desired_label == taskbar_label_ && desired_hash == taskbar_icon_hash_) return;
+
+        BMessenger deskbar("application/x-vnd.Be-TSKB");
+        if (!deskbar.IsValid()) return;
+        const team_id deskbar_team = deskbar.Team();
+        if (desired_label == taskbar_label_
+            && desired_hash == taskbar_icon_hash_
+            && deskbar_team == taskbar_deskbar_team_) {
+            return;
+        }
 
         app_info info{};
         if (GetAppInfo(&info) != B_OK) return;
 
-        BMessenger deskbar("application/x-vnd.Be-TSKB");
-        if (!deskbar.IsValid()) return;
-
-        if (!taskbar_label_.empty()) {
-            BMessage quit_msg(B_SOME_APP_QUIT);
-            quit_msg.AddInt32("be:team", info.team);
-            deskbar.SendMessage(&quit_msg);
-        }
-        if (!desired_label.empty()) {
-            entry_ref ref = info.ref;
-            ref.set_name(desired_label.c_str());
-            BMessage launch_msg(B_SOME_APP_LAUNCHED);
-            launch_msg.AddInt32("be:team", info.team);
-            launch_msg.AddInt32("be:flags", static_cast<int32>(B_SINGLE_LAUNCH));
-            launch_msg.AddString("be:signature", info.signature);
-            launch_msg.AddRef("be:ref", &ref);
+        BMessage msg(kMsgSetTeamIcon);
+        msg.AddInt32("team", info.team);
+        if (desired_label.empty()) {
+            msg.AddBool("clear", true);
+        } else {
+            msg.AddString("name", desired_label.c_str());
             if (desired_icon != nullptr && desired_icon->width > 0 && desired_icon->height > 0
-                && !desired_icon->bgra.empty()) {
-                launch_msg.AddInt32("be:icon_width", desired_icon->width);
-                launch_msg.AddInt32("be:icon_height", desired_icon->height);
-                launch_msg.AddData("be:icon_rgba", B_RAW_TYPE,
-                                   desired_icon->bgra.data(), desired_icon->bgra.size());
+                && desired_icon->width <= 128 && desired_icon->height <= 128
+                && desired_icon->bgra.size()
+                    == static_cast<size_t>(desired_icon->width)
+                        * static_cast<size_t>(desired_icon->height) * 4u) {
+                msg.AddInt32("width", desired_icon->width);
+                msg.AddInt32("height", desired_icon->height);
+                msg.AddData("rgba", B_RAW_TYPE,
+                            desired_icon->bgra.data(), desired_icon->bgra.size());
             }
-            deskbar.SendMessage(&launch_msg);
         }
-        taskbar_label_ = desired_label;
-        taskbar_icon_hash_ = desired_hash;
+
+        // Bounded synchronous send with brief retry on B_ENTRY_NOT_FOUND
+        // per DeskbarPrivate.h ReadyToRun() contract.
+        bool delivered = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            BMessage reply;
+            status_t send_st = deskbar.SendMessage(&msg, &reply, 200000, 200000);
+            if (send_st != B_OK) break;
+            if (reply.what == B_MESSAGE_NOT_UNDERSTOOD) {
+                // Deskbar may still be starting up before its IPC filter is
+                // attached; keep taskbar_deskbar_team_ stale so the follow-up
+                // resync / tray-register retries cleanly.
+                break;
+            }
+            int32 err = B_ERROR;
+            if (reply.FindInt32("error", &err) != B_OK) {
+                break;
+            }
+            if (err == B_ENTRY_NOT_FOUND) {
+                snooze(50000);
+                continue;
+            }
+            delivered = (err == B_OK);
+            break;
+        }
+        if (delivered || desired_label.empty()) {
+            taskbar_label_ = desired_label;
+            taskbar_icon_hash_ = desired_hash;
+            taskbar_deskbar_team_ = delivered ? deskbar_team : -1;
+        }
     }
 
     static void PushStatusToTray(BMessenger& tray, const OwnedVmStatus& snap) {
@@ -2573,6 +2626,13 @@ private:
         }
     }
 
+    void StopRosterWatch() {
+        if (watching_roster_ && be_roster != nullptr) {
+            be_roster->StopWatching(BMessenger(this));
+            watching_roster_ = false;
+        }
+    }
+
     BeCallbacks cb_;
     std::mutex win_mu_;
     std::unordered_map<uint32_t, BMessenger> windows_;
@@ -2582,6 +2642,7 @@ private:
     std::mutex taskbar_mu_;
     std::string taskbar_label_;
     uint64_t taskbar_icon_hash_ = 0;
+    team_id taskbar_deskbar_team_ = -1;
     std::atomic<bool> allow_app_quit_{false};
     std::mutex popup_mu_;
     ConfigPopupWindow* config_popup_ = nullptr;
@@ -2593,6 +2654,7 @@ private:
     BMessenger tray_messenger_;
     bool has_tray_messenger_ = false;
     OwnedVmStatus last_status_;
+    bool watching_roster_ = false;
     bool watching_clipboard_ = false;
     bool deskbar_installed_ = false;
 };
